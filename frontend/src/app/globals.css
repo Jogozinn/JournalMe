@@ -1,5 +1,20 @@
 @import "tailwindcss";
 
+.account-journey { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; min-width: 0; padding: 20px; }
+.account-journey > * { min-width: 0; }
+.account-journey .table-scroll { overflow-x: auto; max-width: 100%; }
+.account-journey table { width: 100%; border-collapse: collapse; text-align: left; }
+.account-journey th, .account-journey td { padding: 10px 12px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+.account-journey caption { text-align: left; padding: 10px 0; }
+.account-journey dd { margin: 0; font-variant-numeric: tabular-nums; }
+.account-journey dt { color: var(--muted); font-size: 12px; }
+.account-journey .account-kpi-row { grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); }
+.account-journey .account-kpi-row > div:last-child { grid-column: auto; }
+.account-journey details { padding: 10px 0; }
+.account-journey summary { cursor: pointer; min-height: 44px; display: list-item; padding: 10px 0; }
+.account-journey .journey-history { margin: 0; padding-left: 20px; }
+.account-journey li { padding: 8px 0; overflow-wrap: anywhere; }
+
 :root {
   color-scheme: dark;
   --canvas: #080a09;
@@ -2242,10 +2257,20 @@ a.trade-row:hover {
 
 .payout-history article {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 8px;
   border-top: 1px solid var(--line);
   padding: 12px 0;
 }
+
+.payout-receipt-form {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr));
+  align-items: end;
+  gap: 12px;
+}
+
+.payout-receipt-form > * { min-width: 0; }
 
 .payout-history article > div:first-child {
   display: flex;
@@ -2965,6 +2990,8 @@ a.trade-row:hover {
 
 .account-section {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
   gap: 14px;
   margin-bottom: 14px;
 }
@@ -4194,7 +4221,7 @@ main {
 
 @media (max-width: 1100px) {
   .account-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
     max-width: 720px;
   }
 

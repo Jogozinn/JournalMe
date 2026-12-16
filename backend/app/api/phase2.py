@@ -25,6 +25,7 @@ from app.domain import TradeSide
 from app.models import (
     AccountGroup,
     AccountGroupMember,
+    AccountPromotion,
     Attachment,
     AuditEvent,
     BrokerExecutionEvent,
@@ -74,6 +75,8 @@ from app.schemas import (
     TradePlaybookUpdate,
     UserPreferenceUpdate,
 )
+from app.services.account_lifecycle import links_for, promotion_dict
+from app.services.account_lifecycle import metadata as lifecycle_metadata
 from app.services.balance import (
     latest_balance_revisions,
     resolve_account_balance,
@@ -1474,6 +1477,22 @@ def update_prop_payout(
             status_code=409,
             detail="An approved payout cannot be reopened or rejected.",
         )
+    received_date = (
+        payload.received_date if "received_date" in payload.model_fields_set else item.received_date
+    )
+    received_amount = (
+        payload.received_amount if "received_amount" in payload.model_fields_set else item.received_amount
+    )
+    if "received_date" in payload.model_fields_set and payload.received_date is None:
+        received_amount = None
+    if (received_date is None) != (received_amount is None):
+        raise HTTPException(422, "Confirm both the actual received amount and receipt date.")
+    if received_date is not None:
+        approval_date = item.approved_date or payload.approved_date or date.today()
+        if payload.status != "approved" or not approval_date <= received_date <= date.today():
+            raise HTTPException(
+                422, "Receipt requires an approved payout and a date from approval through today."
+            )
     before = _model_dict(item)
     if payload.status == "approved" and item.status != "approved":
         status_payload = _calculate_account_prop_status(db, account, profile)
@@ -1535,6 +1554,8 @@ def update_prop_payout(
             )
         )
     item.status = payload.status
+    item.received_date = received_date
+    item.received_amount = received_amount
     if payload.notes is not None:
         item.notes = payload.notes
     _audit(
@@ -1892,6 +1913,16 @@ def export_archive(db: Db, user: CurrentUser) -> StreamingResponse:
     trade_ids = [item.id for item in trades]
     tables: dict[str, list[Any]] = {
         "accounts": accounts,
+        "account_promotions": list(db.scalars(select(AccountPromotion).where(
+            AccountPromotion.predecessor_id.in_(account_ids),
+            AccountPromotion.successor_id.in_(account_ids),
+        ))),
+        "prop_payout_records": list(db.scalars(select(PropPayoutRecord).where(
+            PropPayoutRecord.account_id.in_(account_ids),
+        ))),
+        "prop_payout_cycles": list(db.scalars(select(PropPayoutCycle).where(
+            PropPayoutCycle.account_id.in_(account_ids),
+        ))),
         "trades": trades,
         "trade_journals": list(
             db.scalars(select(TradeJournal).where(TradeJournal.trade_id.in_(trade_ids))).all()
@@ -2450,7 +2481,10 @@ def export_waverr_research_pack(
             "dataset/account_state.json",
             json.dumps(
                 {
-                    "account": _model_dict(account),
+                    "account": {**_model_dict(account), **lifecycle_metadata(account)},
+                    "lifecycle": {
+                        "promotions": [promotion_dict(x) for x in links_for(db, account.id)]
+                    },
                     "balance_resolution": balance_resolution.as_dict(),
                     "note": "Snapshot/derived balances are context. Canonical trade/fill accounting should remain independently auditable.",
                 },

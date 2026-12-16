@@ -1,5 +1,26 @@
 # Production release operations
 
+## JM-AL02 validated release procedure
+
+Use [the current lifecycle release procedure](ACCOUNT_LIFECYCLE_RELEASE.md) for
+the reviewed 0017 → 0018 transition, production backup/restore gates, public build
+configuration, verification and rollback. [Functional evidence](recovery/JM-AL02_CHECKPOINT.md)
+includes real desktop/mobile browser tests and execution of an assembled rollback
+on isolated 0018. Production execution still requires separate authorization.
+
+## JM-AL01 release gate (source only)
+
+This release's head is **0018**, with reviewed parent **0017**. Read-only checks
+on December 15, 2026 found both backend SQLite and configured hosted PostgreSQL
+at 0017; the root historical SQLite is 0006. No live database was upgraded.
+The earlier 0015 local observation below is stale. An isolated SQLite copy and a
+disposable PostgreSQL 17 database rehearsed the lifecycle migration. Existing
+live targets remain 0017 and need a separately authorized release operation.
+Retain 0018 on rollback after lifecycle metadata is recorded; the downgrade
+refuses data loss. Follow the existing backup/restore gates before applying it.
+Exact review startup, migration scope and evidence are in
+[JM-AL01](ACCOUNT_LIFECYCLE.md).
+
 ## Startup and migrations
 
 Hosted PostgreSQL/Supabase startup is read-only. The backend checks that
@@ -30,10 +51,10 @@ expected revision.
 
 ## Rollback release
 
-The migration is additive. Keep 0016 installed when rolling back application
+The lifecycle migration is additive. Keep 0018 installed when rolling back application
 code. The old API code must be packaged with the migration-aware startup gate
 and the complete current Alembic migration directory; an unmodified old image
-does not know revision 0016 and is not a valid rollback target.
+does not know revision 0018 and is not a valid rollback target.
 
 Build that compatibility release from the exact prior working backend commit:
 
@@ -47,9 +68,9 @@ The assembler exports tracked files from that commit, then overlays only the
 current startup/configuration gate and migration graph. Its Docker context omits
 untracked environment files. Build the image from the printed `backend/`
 context. Test its read-only `python -m app.migrations check` and API startup
-against a disposable database already at 0016 before retaining it as the
+against a disposable database already at 0018 before retaining it as the
 rollback image. During rollback, set automatic migration and local bootstrap to
-false; do not downgrade 0016.
+false; do not downgrade 0018.
 
 ## Database and private Storage backup
 
@@ -116,7 +137,7 @@ existing object, and identical existing bytes are safe to resume. Reconciliation
 checks attachment keys, capture screenshot keys, and stored import-file keys
 against the exported object manifest.
 
-## Bridge release sequence
+## Bridge release sequence (historical 0016 cutover)
 
 1. Read the production Alembic revision and deployed application revisions.
    Confirm the selected project, database, API, and frontend match each other.
@@ -149,3 +170,21 @@ Steps 1–3 are evidence gates, not assumed completed work. Step 4 changes
 production schema; steps 5–9 affect deployed application or the NinjaTrader
 installation and require explicit owner authorization when performed by an
 operator.
+
+## WR-02A release note — 2026-12-14 (source patch, not deployed)
+
+Local service defaults and startup paths are aligned; container API bind/publish now agrees on 8066. The new `start_journalme_backend.ps1` checks the explicitly selected schema with migration/bootstrap disabled before startup. The inspected backend SQLite is still 0015; hosted revision is 0017. This patch does not authorize a migration, production repair, AddOn reinstall, key rotation or pending-source approval.
+
+Account reconciliation diagnostics now read replay-batch metadata from the source account and distinguish retained installation HTTP 409 history from later source sync. Unknown upload attempts remain unknown for older clients. Do not treat an empty upload queue or successful heartbeat as execution completeness. Installed AddOn/loaded assembly and deployed backend version still require attribution.
+
+Existing producer export assertions and the Core v3 consumer ran against isolated synthetic accounts; an older captured pack also replayed into disposable Core stores. Those checks do not verify December account history or deployed HTTP transport. Full validation and startup limitations are in `D:\PythonProjects\Waverr\docs\recovery\2026-12-14\WR-02A_IMPLEMENTATION.md`.
+
+## WR-02B commissioning record (2026-12-15)
+
+Local backend migration 0015→0017 was backup/clone verified before applying; no hosted migration occurred. Automatic migrations/bootstrap remain off. Concurrent 0018 account-promotion work is not commissioned by this release. Full evidence and exact service startup: `D:\PythonProjects\Waverr\docs\recovery\2026-12-14\WR-02B_IMPLEMENTATION.md`. Account 0009 authorization is user-resolved; credentials and authorization logic were not changed.
+
+## WR-02C release evidence (2026-12-15)
+
+JM-AL01's 0018 source-only gate above remains authoritative. WR-02C observed live backend/hosted 0017 and historical root SQLite 0006; only a disposable backup copy was upgraded to 0018. Previous columns/rows were unchanged, integrity/FKs passed, and no promotions were invented. The current guarded launcher must reject 0017 until separately authorized release alignment; a running old API's public health is insufficient deployment evidence.
+
+Bridge installation heartbeat is live; account-0009 discovery is old and fees/history completeness remain unknown. Source diagnostics now expose these independently without changing authorization. A clean Companion 0.8.2 review ZIP and install guide are in the recovery workspace `outputs`; the existing public download was not overwritten. The native frontend production build passed using `NEXT_DIST_DIR=.next-wr02c-validation`; no database or deployment was changed. Concurrent JM-AL01/JM-AL02 work was retained. Exact package hash, migration clone evidence, source test results and startup restrictions are in `D:\PythonProjects\Waverr\docs\recovery\2026-12-14\WR-02C_IMPLEMENTATION.md`.

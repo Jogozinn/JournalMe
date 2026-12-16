@@ -9,6 +9,7 @@ from uuid import UUID, uuid4
 from sqlalchemy import (
     JSON,
     Boolean,
+    CheckConstraint,
     Date,
     DateTime,
     Enum,
@@ -108,6 +109,12 @@ class TradingAccount(Base):
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
     active: Mapped[bool] = mapped_column(Boolean, default=True)
     include_in_learning: Mapped[bool] = mapped_column(Boolean, default=True)
+    # Null retains the legacy account_type classification, including preset changes.
+    stage: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    outcome: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    stage_started_on: Mapped[date | None] = mapped_column(Date, nullable=True)
+    evaluation_fee: Mapped[Decimal | None] = mapped_column(MONEY, nullable=True)
+    activation_fee: Mapped[Decimal | None] = mapped_column(MONEY, nullable=True)
     lifecycle_status: Mapped[AccountLifecycleStatus] = mapped_column(
         Enum(
             AccountLifecycleStatus,
@@ -128,6 +135,23 @@ class TradingAccount(Base):
     __table_args__ = (
         UniqueConstraint("user_id", "provider", "external_account_id", name="uq_account_external"),
     )
+
+
+class AccountPromotion(Base):
+    __tablename__ = "account_promotions"
+    __table_args__ = (CheckConstraint("predecessor_id <> successor_id", name="ck_promotion_distinct"),)
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    predecessor_id: Mapped[UUID] = mapped_column(
+        ForeignKey("trading_accounts.id", ondelete="RESTRICT"), unique=True
+    )
+    successor_id: Mapped[UUID] = mapped_column(
+        ForeignKey("trading_accounts.id", ondelete="RESTRICT"), unique=True
+    )
+    promoted_on: Mapped[date] = mapped_column(Date)
+    previous_status: Mapped[str] = mapped_column(String(20))
+    previous_outcome: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
 class BrokerConnection(Base):
@@ -993,6 +1017,8 @@ class PropPayoutRecord(Base):
     )
     request_date: Mapped[date] = mapped_column(Date)
     approved_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    received_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    received_amount: Mapped[Decimal | None] = mapped_column(MONEY, nullable=True)
     requested_amount: Mapped[Decimal] = mapped_column(MONEY)
     approved_gross_amount: Mapped[Decimal | None] = mapped_column(
         MONEY, nullable=True

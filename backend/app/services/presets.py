@@ -16,8 +16,10 @@ from app.models import (
     PropRuleProfileVersion,
     Trade,
     TradingAccount,
+    User,
 )
 from app.schemas import PropPresetApply, PropScalingTierInput
+from app.services.account_lifecycle import links_for, stage
 from app.services.prop_rules import (
     create_profile_version,
     ensure_open_cycle,
@@ -305,6 +307,12 @@ def apply_preset(
             "Create the account, then use the custom rule editor."
         )
     preset, catalog_version = _latest_catalog_version(db, payload.preset_key)
+    db.scalar(select(User).where(User.id == account.user_id).with_for_update())
+    target_stage = "evaluation" if preset.account_phase.lower() == "evaluation" else "funded"
+    if links_for(db, account.id) and stage(account) != target_stage:
+        raise PresetConfigurationError(
+            "Correct promotion links before applying a different stage preset."
+        )
     profile = db.scalar(
         select(PropRuleProfile).where(PropRuleProfile.account_id == account.id)
     )

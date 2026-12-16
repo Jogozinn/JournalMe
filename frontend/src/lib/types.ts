@@ -4,6 +4,13 @@ export type Account = {
   external_account_id: string | null;
   provider: string;
   account_type: string;
+  stage?: "evaluation" | "funded" | "live" | "trading";
+  successor_account_id?: string | null;
+  outcome?: "pending" | "passed" | "failed";
+  account_status?: "active" | "closed" | "archived";
+  stage_started_on?: string | null;
+  evaluation_fee?: string | null;
+  activation_fee?: string | null;
   starting_balance: string | null;
   timezone: string;
   currency: string;

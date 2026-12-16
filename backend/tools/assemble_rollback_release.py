@@ -1,4 +1,4 @@
-"""Build an old-application release that understands the additive 0016 schema."""
+"""Build an old-application release with the current migration-aware startup gate."""
 
 from __future__ import annotations
 
@@ -8,11 +8,15 @@ import subprocess
 import tarfile
 from pathlib import Path
 
+from alembic.config import Config
+from alembic.script import ScriptDirectory
+
 BACKEND = Path(__file__).resolve().parents[1]
 ROOT = BACKEND.parent
 COMPAT_FILES = (
     Path("app/main.py"),
     Path("app/config.py"),
+    Path("app/local-services.json"),
     Path("app/migrations.py"),
     Path("alembic/env.py"),
 )
@@ -28,8 +32,15 @@ def assemble(base_ref: str, output_dir: Path) -> Path:
         raise ValueError("Output directory already exists; choose a new empty path.")
     base_commit = _git("rev-parse", "--verify", f"{base_ref}^{{commit}}")
     migration_files = sorted((BACKEND / "alembic" / "versions").glob("*.py"))
-    if not any(path.name.startswith("0016_") for path in migration_files):
-        raise ValueError("The current source tree does not contain migration 0016.")
+    migration_config = Config()
+    migration_config.set_main_option("script_location", str(BACKEND / "alembic"))
+    heads = ScriptDirectory.from_config(migration_config).get_heads()
+    if len(heads) != 1:
+        raise ValueError("Rollback assembly requires one reviewed migration head.")
+    head = heads[0]
+    for relative in COMPAT_FILES:
+        if not (BACKEND / relative).is_file():
+            raise ValueError(f"Missing startup compatibility file: {relative}")
 
     output_dir.mkdir(parents=True)
     archive = output_dir / "base-backend.tar"
@@ -50,10 +61,11 @@ def assemble(base_ref: str, output_dir: Path) -> Path:
         (target / "ROLLBACK_RELEASE.md").write_text(
             "# Migration-compatible rollback backend\n\n"
             f"Application source: `{base_commit}`\n"
-            "Migration graph: current release, including additive revision 0016.\n\n"
+            f"Migration graph: current release, including additive revision {head}.\n\n"
             "Set `JOURNALME_AUTO_MIGRATE=false` and `JOURNALME_BOOTSTRAP_LOCAL_DATA=false`. "
-            "The API startup checks the installed revision without applying migrations or seeding hosted data. "
-            "Keep revision 0016 installed; do not run a downgrade.\n",
+            "The API startup checks the installed revision without applying migrations "
+            "or seeding hosted data. "
+            f"Keep revision {head} installed; do not run a downgrade.\n",
             encoding="utf-8",
         )
         return target
@@ -70,7 +82,8 @@ def main() -> int:
     target = assemble(args.base_ref, args.output_dir.resolve())
     print(f"Rollback build context ready: {target}")
     print(
-        f"Build with: docker build -f {target / 'Dockerfile'} -t journalme-backend-rollback {target}"
+        f"Build with: docker build -f {target / 'Dockerfile'} "
+        f"-t journalme-backend-rollback {target}"
     )
     return 0
 

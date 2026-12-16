@@ -81,7 +81,7 @@ function AccountSelect() {
     >
       {accounts.map((item) => (
         <option key={item.id} value={item.id}>
-          {item.name} · {money(item.current_balance, item.currency)}
+          {item.name} · {item.stage ?? item.account_type} · {money(item.current_balance, item.currency)}
         </option>
       ))}
     </select>

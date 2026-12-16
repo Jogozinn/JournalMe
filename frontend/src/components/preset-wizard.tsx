@@ -40,14 +40,18 @@ function defaultName(plan: string, phase: string, size: string | null): string {
 export function PresetWizard({
   onSaved,
   onCancel,
+  successorStage,
+  onCreated,
 }: {
   onSaved: () => Promise<void>;
   onCancel: () => void;
+  successorStage?: "funded" | "live";
+  onCreated?: (id: string) => void;
 }) {
   const [presets, setPresets] = useState<Preset[]>([]);
   const [loadingPresets, setLoadingPresets] = useState(true);
   const [step, setStep] = useState(1);
-  const [plan, setPlan] = useState("");
+  const [plan, setPlan] = useState(successorStage === "live" ? CUSTOM_PLAN : "");
   const [phase, setPhase] = useState("");
   const [accountSize, setAccountSize] = useState("");
   const [drawdown, setDrawdown] = useState("");
@@ -55,7 +59,7 @@ export function PresetWizard({
   const [name, setName] = useState("");
   const [nameTouched, setNameTouched] = useState(false);
   const [externalId, setExternalId] = useState("");
-  const [customType, setCustomType] = useState("evaluation");
+  const [customType, setCustomType] = useState(successorStage ? "funded" : "evaluation");
   const [customBalance, setCustomBalance] = useState("50000");
   const [customTimezone, setCustomTimezone] = useState(DEFAULT_TIMEZONE);
   const [customFirmName, setCustomFirmName] = useState("Custom");
@@ -68,13 +72,14 @@ export function PresetWizard({
   const [customDrawdownAmount, setCustomDrawdownAmount] = useState("");
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
+  const [createdAccountId, setCreatedAccountId] = useState<string | null>(null);
 
   useEffect(() => {
     let alive = true;
     api<Preset[]>("/prop-presets")
       .then((items) => {
         if (!alive) return;
-        setPresets(items);
+        setPresets(successorStage ? items.filter((item) => item.account_phase.toLowerCase() === successorStage) : items);
       })
       .catch((reason: Error) => {
         if (alive) setError(reason.message);
@@ -85,7 +90,7 @@ export function PresetWizard({
     return () => {
       alive = false;
     };
-  }, []);
+  }, [successorStage]);
 
   const planOptions = useMemo(() => {
     const catalog = unique(presets.map((item) => item.plan_family));
@@ -218,17 +223,21 @@ export function PresetWizard({
     setSaving(true);
     setError("");
     try {
+      let createdId: string | undefined = createdAccountId ?? undefined;
       if (plan === CUSTOM_PLAN) {
-        const created = await api<{ id: string }>("/accounts", {
-          method: "POST",
+        const created = await api<{ id: string }>(createdAccountId ? `/accounts/${createdAccountId}` : "/accounts", {
+          method: createdAccountId ? "PATCH" : "POST",
           body: JSON.stringify({
             name,
             account_type: customType,
+            stage: successorStage,
             starting_balance: customBalance || null,
             timezone: customTimezone || DEFAULT_TIMEZONE,
             currency: "USD",
           }),
         });
+        createdId = created.id;
+        setCreatedAccountId(created.id);
         if (customRulesRequested) {
           await api(`/prop-rules/${created.id}`, {
             method: "PUT",
@@ -265,7 +274,6 @@ export function PresetWizard({
               qualifying_days_since_last_payout: 0,
               payouts_completed: 0,
               preset_key: null,
-              effective_date: null,
               source_note: "Custom rules entered during account creation.",
               scaling_tiers: [],
               rules_enabled_json: {
@@ -281,12 +289,13 @@ export function PresetWizard({
             }),
           });
         }
-      } else if (preset) {
-        await api("/accounts/from-preset", {
+      } else if (preset && !createdAccountId) {
+        const created = await api<{ account: { id: string } }>("/accounts/from-preset", {
           method: "POST",
           body: JSON.stringify({
             account: {
               name,
+              stage: successorStage,
               external_account_id: externalId || null,
               provider: "tradovate",
               account_type:
@@ -306,7 +315,10 @@ export function PresetWizard({
             },
           }),
         });
+        createdId = created.account.id;
+        setCreatedAccountId(created.account.id);
       }
+      if (createdId) onCreated?.(createdId);
       await onSaved();
       setStep(6);
     } catch (reason) {
@@ -349,7 +361,7 @@ export function PresetWizard({
               id="preset_plan"
               value={plan}
               onChange={(event) => choosePlan(event.target.value)}
-              disabled={loadingPresets}
+              disabled={loadingPresets || Boolean(createdAccountId)}
             >
               {loadingPresets && <option value="">Loading plans…</option>}
               {planOptions.map((item) => <option key={item} value={item}>{prettyPlan(item)}</option>)}
@@ -372,6 +384,7 @@ export function PresetWizard({
               <label htmlFor="custom_account_type">Account type</label>
               <select
                 id="custom_account_type"
+                disabled={Boolean(successorStage) || Boolean(createdAccountId)}
                 value={customType}
                 onChange={(event) => {
                   setCustomType(event.target.value);
@@ -380,7 +393,7 @@ export function PresetWizard({
                 }}
               >
                 <option value="evaluation">Evaluation</option>
-                <option value="funded">Funded</option>
+                <option value="funded">{successorStage === "live" ? "Live" : "Funded"}</option>
                 <option value="simulated">Simulated</option>
                 <option value="personal">Personal</option>
               </select>
@@ -556,7 +569,7 @@ export function PresetWizard({
 
           <dl>
             <div><dt>Plan</dt><dd>{plan === CUSTOM_PLAN ? "Custom" : preset?.display_name ?? prettyPlan(plan)}</dd></div>
-            <div><dt>Phase / type</dt><dd>{plan === CUSTOM_PLAN ? prettyPhase(customType) : prettyPhase(phase)}</dd></div>
+            <div><dt>Phase / type</dt><dd>{plan === CUSTOM_PLAN ? prettyPhase(successorStage ?? customType) : prettyPhase(phase)}</dd></div>
             <div><dt>Starting balance</dt><dd>{money(plan === CUSTOM_PLAN ? customBalance || null : preset?.account_size)}</dd></div>
             {plan !== CUSTOM_PLAN && preset && <div><dt>Maximum loss</dt><dd>{money(String(preset.rules.max_loss ?? ""))}</dd></div>}
             {requiresDll && <div><dt>DLL</dt><dd>{dll === "on" ? "$1,200.00" : dll === "off" ? "Not applicable" : "Not selected"}</dd></div>}

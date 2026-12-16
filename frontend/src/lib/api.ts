@@ -4,11 +4,13 @@ import {
   refreshAuthorizationHeaders,
 } from "@/lib/auth-session";
 
+import localServices from "../../../backend/app/local-services.json";
+
 /** One API-origin seam for desktop/local and hosted web deployments. */
 export const API_BASE_URL =
   process.env.NEXT_PUBLIC_JOURNALME_API_URL ??
   process.env.NEXT_PUBLIC_API_URL ??
-  "http://127.0.0.1:8066/api/v1";
+  `http://${localServices.apiHost}:${localServices.apiPort}${localServices.apiPrefix}`;
 const API_URL = API_BASE_URL;
 
 const inFlightGets = new Map<string, Promise<unknown>>();
@@ -210,6 +212,10 @@ export function quantity(
     : numeric.toLocaleString("en-US", { maximumFractionDigits: 6 });
   if (!includeUnit) return display;
   return `${display} ${numeric === 1 ? "contract" : "contracts"}`;
+}
+
+export function localDateInput(value = new Date()): string {
+  return `${value.getFullYear()}-${String(value.getMonth() + 1).padStart(2, "0")}-${String(value.getDate()).padStart(2, "0")}`;
 }
 
 export function dateTime(

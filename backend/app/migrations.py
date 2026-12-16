@@ -24,6 +24,7 @@ def _alembic_config(settings: Settings) -> Config:
     config.set_main_option("script_location", str(backend_root / "alembic"))
     # Alembic's ConfigParser treats percent signs as interpolation markers.
     config.set_main_option("sqlalchemy.url", settings.database_url.replace("%", "%%"))
+    config.attributes["journalme_settings"] = settings
     return config
 
 

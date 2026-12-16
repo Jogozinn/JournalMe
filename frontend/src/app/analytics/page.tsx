@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useState } from "react";
 
 import { useAccount } from "@/components/account-provider";
+import Link from "next/link";
 import { AuthenticatedDownloadLink } from "@/components/authenticated-assets";
 import { EmptyState, ErrorState, PageHeader, Pnl, Skeleton } from "@/components/ui";
 import { api, hourLabel12, money, percent } from "@/lib/api";
@@ -133,6 +134,7 @@ export default function AnalyticsPage() {
   return (
     <>
       <PageHeader eyebrow="Pattern scan" title="Analytics" description="Find where the results are coming from without hiding the sample size." />
+      <p className="muted">{account.stage ?? account.account_type} performance · <Link href={`/accounts/${account.id}#journey`}>Compare stages and view account journey</Link></p>
       <section className="analytics-filters card premium-filter-bar analytics-filter-bar">
         <input aria-label="Filter symbol" type="search" placeholder="Filter symbol" value={symbol} onChange={(event) => setSymbol(event.target.value)} />
         <select aria-label="Side" value={side} onChange={(event) => setSide(event.target.value)}><option value="">Long and short</option><option value="long">Long</option><option value="short">Short</option></select>

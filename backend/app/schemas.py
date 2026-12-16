@@ -26,6 +26,10 @@ class AccountCreate(BaseModel):
     currency: str = Field(default="USD", min_length=3, max_length=3)
     notes: str | None = Field(default=None, max_length=5000)
     include_in_learning: bool = True
+    stage: Literal["evaluation", "funded", "live", "trading"] | None = None
+    stage_started_on: date | None = None
+    evaluation_fee: Decimal | None = Field(default=None, ge=0)
+    activation_fee: Decimal | None = Field(default=None, ge=0)
 
 
 class AccountUpdate(BaseModel):
@@ -37,6 +41,22 @@ class AccountUpdate(BaseModel):
     lifecycle_status: AccountLifecycleStatus | None = None
     include_in_learning: bool | None = None
     notes: str | None = Field(default=None, max_length=5000)
+    stage: Literal["evaluation", "funded", "live", "trading"] | None = None
+    outcome: Literal["pending", "passed", "failed"] | None = None
+    stage_started_on: date | None = None
+    evaluation_fee: Decimal | None = Field(default=None, ge=0)
+    activation_fee: Decimal | None = Field(default=None, ge=0)
+
+
+class AccountPromotionCreate(BaseModel):
+    successor_id: UUID
+    promoted_on: date
+    outcome: Literal["passed"]
+
+
+class AccountPromotionCorrection(BaseModel):
+    reason: str = Field(min_length=1, max_length=500)
+    model_config = ConfigDict(str_strip_whitespace=True)
 
 
 class DailyJournalUpdate(BaseModel):
@@ -312,6 +332,8 @@ class PropPayoutCreate(BaseModel):
 class PropPayoutUpdate(BaseModel):
     status: Literal["pending", "approved", "rejected", "canceled"]
     approved_date: date | None = None
+    received_date: date | None = None
+    received_amount: Decimal | None = Field(default=None, ge=0)
     approved_gross_amount: Decimal | None = Field(default=None, gt=0)
     notes: str | None = Field(default=None, max_length=2000)
     reason: str = Field(min_length=1, max_length=500)

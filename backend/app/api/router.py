@@ -21,6 +21,8 @@ from app.config import get_settings
 from app.database import get_db
 from app.domain import TradeSide
 from app.models import (
+    AccountLifecycleStatus,
+    AccountPromotion,
     Attachment,
     BrokerConnection,
     BrokerExecutionEvent,
@@ -49,6 +51,8 @@ from app.models import (
 from app.schemas import (
     AccountCreate,
     AccountFromPresetCreate,
+    AccountPromotionCorrection,
+    AccountPromotionCreate,
     AccountUpdate,
     BrokerBridgeAccountSnapshot,
     BrokerBridgeExecutionBatch,
@@ -73,6 +77,7 @@ from app.schemas import (
     TradeSequenceSave,
 )
 from app.seed import seed_default_tags
+from app.services import account_lifecycle
 from app.services.balance import (
     BalanceResolution,
     latest_balance_revisions,
@@ -84,6 +89,7 @@ from app.services.broker_bridge_auth import (
     issue_bridge_token,
     revoke_bridge_token,
 )
+from app.services.bridge_health import bridge_health
 from app.services.broker_ingestion import materialize_closed_trades
 from app.services.import_sessions import build_preview, commit_import
 from app.services.importer import (
@@ -347,6 +353,7 @@ def _account_dict(
         "include_in_learning": account.include_in_learning,
         "lifecycle_status": account.lifecycle_status.value,
         "net_pnl": _decimal(net_pnl),
+        **account_lifecycle.metadata(account),
     }
     if balance is not None:
         result["current_balance"] = _decimal(balance.resolved_current_balance)
@@ -471,13 +478,19 @@ def list_accounts(
             .group_by(Trade.account_id)
         ).all()
     ) if accounts else {}
+    successors = dict(
+        db.execute(
+            select(AccountPromotion.predecessor_id, AccountPromotion.successor_id)
+            .where(AccountPromotion.predecessor_id.in_([item.id for item in accounts]))
+        ).all()
+    ) if accounts else {}
     return [
-        _account_dict(
-            account,
-            balances[account.id],
-            profiles.get(account.id),
-            net_pnls.get(account.id),
-        )
+        {
+            **_account_dict(
+                account, balances[account.id], profiles.get(account.id), net_pnls.get(account.id),
+            ),
+            "successor_account_id": str(successors[account.id]) if account.id in successors else None,
+        }
         for account in accounts
     ]
 
@@ -534,8 +547,53 @@ def update_account(
     account_id: UUID, payload: AccountUpdate, db: Db, user: CurrentUser
 ) -> dict[str, Any]:
     account = _account_or_404(db, user, account_id)
-    for key, value in payload.model_dump(exclude_unset=True).items():
+    updates = payload.model_dump(exclude_unset=True)
+    db.scalar(select(User).where(User.id == user.id).with_for_update())
+    db.refresh(account)
+    if any(
+        key in updates and updates[key] is None
+        for key in ("lifecycle_status", "account_type", "name", "active")
+    ):
+        raise HTTPException(422, "Account type, name, status and active flag cannot be null.")
+    before = account_lifecycle.metadata(account)
+    links = account_lifecycle.links_for(db, account.id)
+    if links and any(key in updates for key in ("stage", "account_type")):
+        candidate_type = updates.get("account_type") or account.account_type
+        candidate_stage = updates.get("stage", account.stage) or (
+            candidate_type.value if candidate_type.value in {"evaluation", "funded"} else "trading"
+        )
+        if candidate_stage != account_lifecycle.stage(account):
+            raise HTTPException(409, "Correct promotion links before changing the account stage.")
+    outgoing = next((x for x in links if x.predecessor_id == account.id), None)
+    if outgoing:
+        if "outcome" in updates and updates["outcome"] != "passed":
+            raise HTTPException(409, "Correct the promotion before changing its passing outcome.")
+        if updates.get("lifecycle_status") == AccountLifecycleStatus.BLOWN:
+            raise HTTPException(409, "Correct the promotion before changing its passing outcome.")
+        if updates.get("stage_started_on") and updates["stage_started_on"] > outgoing.promoted_on:
+            raise HTTPException(422, "Stage start cannot follow promotion.")
+    if "lifecycle_status" in updates and "outcome" not in updates:
+        updates["outcome"] = {"passed": "passed", "blown": "failed"}.get(
+            updates["lifecycle_status"].value, before["outcome"]
+        )
+    legacy_outcome = {"passed": "passed", "blown": "failed"}.get(
+        updates.get("lifecycle_status")
+    )
+    if legacy_outcome and updates.get("outcome") != legacy_outcome:
+        raise HTTPException(422, "Legacy passing/failure status must agree with the outcome.")
+    if (
+        "outcome" in updates and "lifecycle_status" not in updates
+        and account.lifecycle_status != AccountLifecycleStatus.CLOSED
+    ):
+        updates["lifecycle_status"] = {
+            "passed": AccountLifecycleStatus.PASSED,
+            "failed": AccountLifecycleStatus.BLOWN,
+        }.get(updates["outcome"], AccountLifecycleStatus.ACTIVE)
+    for key, value in updates.items():
         setattr(account, key, value)
+    after = account_lifecycle.metadata(account)
+    if before != after:
+        account_lifecycle.audit(db, account, "update", before, after)
     db.commit()
     profile = db.scalar(
         select(PropRuleProfile).where(PropRuleProfile.account_id == account.id)
@@ -548,10 +606,39 @@ def update_account(
     )
 
 
+@router.get("/account-journeys")
+def account_journeys(db: Db, user: CurrentUser, account_id: UUID | None = None):
+    return account_lifecycle.journey(db, user.id, account_id, _metrics)
+
+
+@router.post("/accounts/{account_id}/promotion", status_code=201)
+def promote_account(account_id: UUID, payload: AccountPromotionCreate, db: Db, user: CurrentUser):
+    predecessor = _account_or_404(db, user, account_id)
+    successor = _account_or_404(db, user, payload.successor_id)
+    try:
+        link = account_lifecycle.promote(db, predecessor, successor, payload.promoted_on)
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(409, "An account is already promoted or linked.") from exc
+    return account_lifecycle.promotion_dict(link)
+
+
+@router.delete("/accounts/{account_id}/promotion", status_code=204, response_model=None)
+def correct_account_promotion(
+    account_id: UUID, payload: AccountPromotionCorrection, db: Db, user: CurrentUser,
+):
+    account = _account_or_404(db, user, account_id)
+    account_lifecycle.unlink(db, account, payload.reason)
+    db.commit()
+
+
 @router.post("/accounts/{account_id}/archive")
 def archive_account(account_id: UUID, db: Db, user: CurrentUser) -> dict[str, Any]:
     account = _account_or_404(db, user, account_id)
+    before = account_lifecycle.metadata(account)
     account.active = False
+    account_lifecycle.audit(db, account, "archive", before, account_lifecycle.metadata(account))
     db.commit()
     return _account_dict(
         account,
@@ -564,7 +651,9 @@ def archive_account(account_id: UUID, db: Db, user: CurrentUser) -> dict[str, An
 @router.post("/accounts/{account_id}/restore")
 def restore_account(account_id: UUID, db: Db, user: CurrentUser) -> dict[str, Any]:
     account = _account_or_404(db, user, account_id)
+    before = account_lifecycle.metadata(account)
     account.active = True
+    account_lifecycle.audit(db, account, "restore", before, account_lifecycle.metadata(account))
     db.commit()
     return _account_dict(
         account,
@@ -577,7 +666,9 @@ def restore_account(account_id: UUID, db: Db, user: CurrentUser) -> dict[str, An
 @router.delete("/accounts/{account_id}", status_code=status.HTTP_204_NO_CONTENT, response_model=None)
 def deactivate_account(account_id: UUID, db: Db, user: CurrentUser) -> None:
     account = _account_or_404(db, user, account_id)
+    before = account_lifecycle.metadata(account)
     account.active = False
+    account_lifecycle.audit(db, account, "archive", before, account_lifecycle.metadata(account))
     db.commit()
 
 
@@ -2430,7 +2521,7 @@ def broker_reconciliation_diagnostic(
             else (item.metadata_json or {})
         )
         snapshot = (item.metadata_json or {}).get("account_snapshot")
-        active_batch = metadata.get("active_execution_batch") or {}
+        active_batch = (item.metadata_json or {}).get("active_execution_batch") or {}
         connection_reports.append(
             {
                 "connection_id": redacted(str(item.id)),
@@ -2443,6 +2534,7 @@ def broker_reconciliation_diagnostic(
                 "authorized_account_id": str(item.account_id) if item.account_id else None,
                 "last_seen_at": _timestamp(item.last_seen_at),
                 "last_sync_at": _timestamp(item.last_sync_at),
+                "health": bridge_health(status=item.status, last_seen_at=item.last_seen_at, last_sync_at=item.last_sync_at, metadata=metadata, source_metadata=item.metadata_json if installation else None, installation_last_seen_at=installation.last_seen_at if installation else None, installation_status=installation.status if installation else None),
                 "pending_uploads": metadata.get("pending_uploads"),
                 "legacy_pending_uploads": metadata.get("legacy_pending_uploads"),
                 "last_failure_code": metadata.get("last_failure_code"),
@@ -2472,7 +2564,7 @@ def broker_reconciliation_diagnostic(
             if any(
                 (report["pending_uploads"] or 0) > 0
                 or (report["legacy_pending_uploads"] or 0) > 0
-                or report["last_failure_code"]
+                or report["health"]["failure_state"] == "UNRESOLVED_OR_UNATTRIBUTED"
                 or report["last_out_of_order_execution_at"]
                 or report["active_replay_batch"]
                 for report in connection_reports

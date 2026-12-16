@@ -3,9 +3,9 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
-    "dev": "next dev --turbopack --hostname localhost --port 3070",
+    "dev": "node scripts/next.cjs dev --turbopack",
     "build": "next build",
-    "start": "next start --hostname localhost --port 3070",
+    "start": "node scripts/next.cjs start",
     "lint": "eslint .",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
@@ -14,8 +14,8 @@
     "desktop:dev": "npm --prefix ../desktop run dev",
     "desktop:build": "npm --prefix ../desktop run package:win",
     "desktop:start": "npm --prefix ../desktop run start",
-    "dev:webpack": "next dev --hostname localhost --port 3070",
-    "dev:clean": "node -e \"require('fs').rmSync('.next-dev',{recursive:true,force:true})\" && next dev --turbopack --hostname localhost --port 3070"
+    "dev:webpack": "node scripts/next.cjs dev",
+    "dev:clean": "node -e \"require('fs').rmSync('.next-dev',{recursive:true,force:true})\" && node scripts/next.cjs dev --turbopack"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.117.1",

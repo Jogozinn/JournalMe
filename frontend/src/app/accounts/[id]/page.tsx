@@ -5,8 +5,9 @@ import { FormEvent, useCallback, useEffect, useState } from "react";
 import { useParams } from "next/navigation";
 
 import { useAccount } from "@/components/account-provider";
+import { AccountJourney } from "@/components/account-journey";
 import { ErrorState, PageHeader, Pnl, Skeleton } from "@/components/ui";
-import { api, dateTime, money } from "@/lib/api";
+import { api, dateTime, localDateInput, money } from "@/lib/api";
 import {
   applicable,
   cleanDecimalInput,
@@ -131,6 +132,8 @@ type PayoutRecord = {
   id: string;
   request_date: string;
   approved_date: string | null;
+  received_date: string | null;
+  received_amount: string | null;
   requested_amount: string;
   approved_gross_amount: string | null;
   trader_amount: string | null;
@@ -298,7 +301,8 @@ export default function AccountDetailPage() {
   }
   async function createPayout(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const form = new FormData(event.currentTarget);
+    const formElement = event.currentTarget;
+    const form = new FormData(formElement);
     setSaving(true);
     setError("");
     try {
@@ -310,15 +314,15 @@ export default function AccountDetailPage() {
           notes: optionalFormValue(form, "payout_notes"),
         }),
       });
-      event.currentTarget.reset();
-      await load();
+      formElement.reset();
+      await Promise.all([load(), refresh()]);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Payout could not be recorded.");
     } finally {
       setSaving(false);
     }
   }
-  async function updatePayout(payoutId: string, status: "approved" | "rejected") {
+  async function updatePayout(payoutId: string, status: "approved" | "rejected", receivedDate?: string, receivedAmount?: string) {
     setSaving(true);
     setError("");
     try {
@@ -326,12 +330,14 @@ export default function AccountDetailPage() {
         method: "PATCH",
         body: JSON.stringify({
           status,
-          approved_date: status === "approved" ? new Date().toISOString().slice(0, 10) : null,
+          received_date: receivedDate,
+          received_amount: receivedAmount,
+          approved_date: status === "approved" ? localDateInput() : null,
           approved_gross_amount: null,
           reason: `Marked ${status} in JournalMe.`,
         }),
       });
-      await load();
+      await Promise.all([load(), refresh()]);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Payout could not be updated.");
     } finally {
@@ -340,7 +346,8 @@ export default function AccountDetailPage() {
   }
   async function addAdjustment(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const form = new FormData(event.currentTarget);
+    const formElement = event.currentTarget;
+    const form = new FormData(formElement);
     setSaving(true);
     try {
       await api("/manual-adjustments", {
@@ -354,8 +361,8 @@ export default function AccountDetailPage() {
           status: form.get("adjustment_status"),
         }),
       });
-      event.currentTarget.reset();
-      await load();
+      formElement.reset();
+      await Promise.all([load(), refresh()]);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Adjustment could not be recorded.");
     } finally {
@@ -373,7 +380,7 @@ export default function AccountDetailPage() {
           reason: "Approved in JournalMe.",
         }),
       });
-      await load();
+      await Promise.all([load(), refresh()]);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Adjustment could not be approved.");
     } finally {
@@ -389,11 +396,12 @@ export default function AccountDetailPage() {
         max_mini_contracts: 0,
         max_micro_contracts: 0,
       }];
-  const today = new Date().toISOString().slice(0, 10);
+  const today = localDateInput();
   return (
     <>
       <PageHeader eyebrow={`${account.provider} · ${account.account_type}`} title={account.name} description={`All dates use ${account.timezone}. Imported and manual sources remain visibly distinct.`} action={<Link className="button" href="/accounts">All accounts</Link>} />
       {error && <ErrorState message={error} />}
+      <AccountJourney account={account} onChanged={async () => { await Promise.all([refresh(), load()]); }} />
       <section className="card account-balance-summary">
         <div>
           <p className="eyebrow">Resolved account balance</p>
@@ -528,7 +536,7 @@ export default function AccountDetailPage() {
           <div className="field span-2"><label htmlFor="payout_notes">Notes</label><input id="payout_notes" name="payout_notes" maxLength={2000} /></div>
           <button className="button primary" disabled={saving || !propStatus.payout_cycle.eligible_for_payout}>Record payout request</button>
         </form>
-        {!!payouts.length && <div className="payout-history"><h3>Payout records</h3>{payouts.map((item) => <article key={item.id}><div><strong>{money(item.requested_amount)}</strong><span className={`status-text ${item.status === "approved" ? "complete" : "partial"}`}>{item.status}</span></div><small>Requested {item.request_date}{item.approved_date ? ` · approved ${item.approved_date}` : ""}</small>{item.status === "pending" && <div className="form-actions"><button className="button" disabled={saving} onClick={() => void updatePayout(item.id, "rejected")}>Reject</button><button className="button primary" disabled={saving} onClick={() => void updatePayout(item.id, "approved")}>Approve</button></div>}</article>)}</div>}
+        {!!payouts.length && <div className="payout-history"><h3>Payout records</h3>{payouts.map((item) => <article key={item.id}><div><strong>{money(item.requested_amount)}</strong><span className={`status-text ${item.status === "approved" ? "complete" : "partial"}`}>{item.status}</span></div><small>Requested {item.request_date}{item.approved_date ? ` · approved ${item.approved_date}` : ""}</small>{item.status === "approved" && <form className="form-actions payout-receipt-form" onSubmit={(event) => { event.preventDefault(); const form = new FormData(event.currentTarget); void updatePayout(item.id, "approved", String(form.get("received_date")), String(form.get("received_amount"))); }}><label className="field">Received date<input type="date" name="received_date" required min={item.approved_date ?? undefined} max={localDateInput()} defaultValue={item.received_date ?? ""} /></label><label className="field">Actual received amount ({account.currency})<input type="number" name="received_amount" min="0" step="0.0001" required defaultValue={item.received_amount ?? ""} /></label><button className="button" disabled={saving}>Confirm payout received</button></form>}{item.received_date && <small>Received {money(item.received_amount, account.currency)} · {item.received_date}</small>}{item.status === "pending" && <div className="form-actions"><button className="button" disabled={saving} onClick={() => void updatePayout(item.id, "rejected")}>Reject</button><button className="button primary" disabled={saving} onClick={() => void updatePayout(item.id, "approved")}>Approve</button></div>}</article>)}</div>}
         <details><summary>Calculation breakdown</summary>{Object.entries(propStatus.formulas).map(([name, formula]) => <p key={name}><strong>{name.replaceAll("_", " ")}:</strong> {formula}</p>)}</details>
         <p className="notice warning">{propStatus.warning}</p>
       </section>}

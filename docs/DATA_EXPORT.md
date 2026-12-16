@@ -1,5 +1,10 @@
 # Data Export and Backup
 
+JM-AL01 adds lifecycle metadata and promotion references to the existing v3
+research pack's account state without changing its account-owned ledger scope.
+The private archive also includes promotions and payout records/cycles. See
+[account lifecycle contracts](ACCOUNT_LIFECYCLE.md#api-and-waverr-contracts).
+
 JournalMe provides synchronous exports for the current local/personal scale:
 
 - account trades as CSV

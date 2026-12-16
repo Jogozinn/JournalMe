@@ -1,0 +1,10 @@
+{
+  "apiHost": "127.0.0.1",
+  "apiPort": 8066,
+  "apiPrefix": "/api/v1",
+  "webHost": "localhost",
+  "webPort": 3070,
+  "desktopHost": "127.0.0.1",
+  "desktopPort": 3066,
+  "bridgeFreshnessSeconds": 180
+}

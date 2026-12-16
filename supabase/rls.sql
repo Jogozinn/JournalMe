@@ -340,4 +340,8 @@ with check (
 -- is created, so authenticated/anon clients cannot access it through RLS.
 alter table public.auth_identities enable row level security;
 
+-- Server-managed: all promotion reads/writes pass FastAPI ownership, stage,
+-- chronology and cycle checks. No browser client policy bypasses validation.
+alter table public.account_promotions enable row level security;
+
 commit;

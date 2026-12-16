@@ -5,6 +5,7 @@ import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
 
 import { useAccount } from "@/components/account-provider";
 import { PresetWizard } from "@/components/preset-wizard";
+import { AccountJourney } from "@/components/account-journey";
 import { ErrorState, PageHeader, Pnl } from "@/components/ui";
 import { api, money } from "@/lib/api";
 import type { Account } from "@/lib/types";
@@ -17,12 +18,13 @@ type AccountGroup = {
 };
 
 function lifecycleLabel(account: Account): string {
+  if (!account.active) return "archived";
   return account.lifecycle_status.replaceAll("_", " ");
 }
 
 function planLabel(account: Account): string {
-  if (!account.active_plan) return account.account_type;
-  return `${account.active_plan.plan_family} · ${account.active_plan.phase}`;
+  if (!account.active_plan) return account.stage ?? account.account_type;
+  return `${account.active_plan.plan_family} · ${account.stage ?? account.active_plan.phase}`;
 }
 
 function AccountCard({
@@ -79,7 +81,7 @@ function AccountCard({
           <span>{money(account.active_plan.account_size, account.currency)} plan</span>
         )}
         <span>{account.timezone.replace("America/", "")}</span>
-        <span className="capitalize">{account.account_type}</span>
+        <span className="capitalize">{account.stage ?? account.account_type}</span>
         {account.configuration_required && (
           <span className="warning-text">Needs configuration</span>
         )}
@@ -94,6 +96,9 @@ function AccountCard({
           )}
         </div>
         <div>
+          {account.active && account.account_status !== "closed" && account.outcome !== "failed" && !account.successor_account_id && ["evaluation", "funded"].includes(account.stage ?? account.account_type) && (
+            <Link className="button quiet compact" href={`/accounts/${account.id}#journey`}>Promote to {(account.stage ?? account.account_type) === "evaluation" ? "Funded" : "Live"}</Link>
+          )}
           <Link className={`button compact ${busy ? "disabled" : ""}`} aria-disabled={busy} href={busy ? "#" : `/accounts/${account.id}`}>
             Manage
           </Link>
@@ -144,7 +149,8 @@ export default function AccountsPage() {
 
   async function createGroup(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const form = new FormData(event.currentTarget);
+    const formElement = event.currentTarget;
+    const form = new FormData(formElement);
     try {
       await api("/account-groups", {
         method: "POST",
@@ -154,7 +160,7 @@ export default function AccountsPage() {
           account_ids: form.getAll("group_account_ids"),
         }),
       });
-      event.currentTarget.reset();
+      formElement.reset();
       setGroupOpen(false);
       await loadManagementData();
     } catch (reason) {
@@ -197,7 +203,7 @@ export default function AccountsPage() {
       <PageHeader
         eyebrow="Workspace"
         title="Accounts"
-        description="Keep live accounts in front of you and move finished accounts into history without losing their journal."
+        description="Keep active accounts in front of you and move finished accounts into history without losing their journal."
         action={(
           <button className="button primary" type="button" onClick={() => setCreating(true)}>
             + Add account
@@ -206,6 +212,7 @@ export default function AccountsPage() {
       />
 
       {error && <ErrorState message={error} />}
+      <AccountJourney />
 
       <section className="account-overview-strip" aria-label="Account overview">
         <div>

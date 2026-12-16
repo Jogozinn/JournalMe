@@ -1,12 +1,16 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { api, duration, errorMessage, hourLabel12, money, percent, quantity, timeOnly } from "@/lib/api";
+import { api, duration, errorMessage, hourLabel12, localDateInput, money, percent, quantity, timeOnly } from "@/lib/api";
 
 afterEach(() => {
   vi.restoreAllMocks();
 });
 
 describe("financial presentation", () => {
+  it("uses the local calendar date for date inputs, including evening and midnight", () => {
+    expect(localDateInput(new Date(2026, 11, 15, 20, 30))).toBe("2026-12-15");
+    expect(localDateInput(new Date(2026, 0, 2, 0, 5))).toBe("2026-01-02");
+  });
   it("distinguishes unavailable values from zero", () => {
     expect(money(null)).toBe("Unavailable");
     expect(money("0")).toContain("$0.00");

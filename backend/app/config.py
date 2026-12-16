@@ -1,3 +1,4 @@
+import json
 import os
 from functools import lru_cache
 from pathlib import Path
@@ -17,17 +18,23 @@ def _optional_bool_environment(name: str) -> bool | None:
     raise ValueError(f"{name} must be true or false.")
 
 
+BACKEND_ROOT = Path(__file__).resolve().parents[1]
+LOCAL_SERVICES = json.loads((Path(__file__).parent / "local-services.json").read_text(encoding="utf-8"))
+
+
 class Settings(BaseModel):
     app_name: str = os.getenv("JOURNALME_APP_NAME", "JournalMe")
-    api_prefix: str = os.getenv("JOURNALME_API_PREFIX", "/api/v1")
-    database_url: str = os.getenv("DATABASE_URL", "sqlite:///./journalme.db")
+    api_prefix: str = os.getenv("JOURNALME_API_PREFIX", LOCAL_SERVICES["apiPrefix"])
+    api_host: str = os.getenv("JOURNALME_API_HOST", LOCAL_SERVICES["apiHost"])
+    api_port: int = Field(default=int(os.getenv("JOURNALME_API_PORT", LOCAL_SERVICES["apiPort"])), ge=1, le=65535)
+    database_url: str = os.getenv("DATABASE_URL", "sqlite:///" + (BACKEND_ROOT / "journalme.db").as_posix())
     auto_migrate: bool | None = Field(
         default_factory=lambda: _optional_bool_environment("JOURNALME_AUTO_MIGRATE")
     )
     bootstrap_local_data: bool | None = Field(
         default_factory=lambda: _optional_bool_environment("JOURNALME_BOOTSTRAP_LOCAL_DATA")
     )
-    storage_path: Path = Path(os.getenv("JOURNALME_STORAGE_PATH", "./storage"))
+    storage_path: Path = Path(os.getenv("JOURNALME_STORAGE_PATH", str(BACKEND_ROOT / "storage")))
     data_provider: str = os.getenv("JOURNALME_DATA_PROVIDER", "local")
     storage_provider: str = os.getenv("JOURNALME_STORAGE_PROVIDER", "local")
     supabase_url: str | None = os.getenv("SUPABASE_URL")
@@ -37,7 +44,7 @@ class Settings(BaseModel):
     supabase_db_url: str | None = os.getenv("SUPABASE_DB_URL")
     supabase_jwt_audience: str = os.getenv("SUPABASE_JWT_AUDIENCE", "authenticated")
     cors_origins: str = os.getenv(
-        "JOURNALME_CORS_ORIGINS", "http://localhost:3070,http://127.0.0.1:3066"
+        "JOURNALME_CORS_ORIGINS", f"http://{LOCAL_SERVICES['webHost']}:{LOCAL_SERVICES['webPort']},http://{LOCAL_SERVICES['desktopHost']}:{LOCAL_SERVICES['desktopPort']}"
     )
     max_upload_bytes: int = int(os.getenv("JOURNALME_MAX_UPLOAD_BYTES", str(10 * 1024 * 1024)))
     local_user_email: str = os.getenv("JOURNALME_LOCAL_USER_EMAIL", "trader@journalme.local")
