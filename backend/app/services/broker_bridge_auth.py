@@ -50,7 +50,7 @@ def authenticate_bridge_token(db: Session, token: str | None) -> BrokerConnectio
     except ValueError as exc:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Bridge token is invalid.") from exc
     connection = db.scalar(select(BrokerConnection).where(BrokerConnection.id == connection_id))
-    if connection is None or not connection.bridge_token_hash:
+    if connection is None or connection.connection_type == "research_export" or not connection.bridge_token_hash:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Bridge token is invalid or revoked.")
     expected = hashlib.sha256(token.encode("utf-8")).hexdigest()
     if not hmac.compare_digest(expected, connection.bridge_token_hash):

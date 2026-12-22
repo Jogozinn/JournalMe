@@ -1746,6 +1746,7 @@ def _broker_connection_or_404(
         select(BrokerConnection).where(
             BrokerConnection.id == connection_id,
             BrokerConnection.user_id == user.id,
+            BrokerConnection.connection_type != "research_export",
         )
     )
     if connection is None:
@@ -1780,7 +1781,7 @@ def _broker_connection_dict(connection: BrokerConnection) -> dict[str, Any]:
 def list_broker_connections(db: Db, user: CurrentUser) -> list[dict[str, Any]]:
     items = db.scalars(
         select(BrokerConnection)
-        .where(BrokerConnection.user_id == user.id)
+        .where(BrokerConnection.user_id == user.id, BrokerConnection.connection_type != "research_export")
         .order_by(BrokerConnection.created_at)
     ).all()
     by_id = {item.id: item for item in items}
@@ -1804,6 +1805,8 @@ def list_broker_connections(db: Db, user: CurrentUser) -> list[dict[str, Any]]:
 def create_broker_connection(
     payload: BrokerConnectionCreate, db: Db, user: CurrentUser
 ) -> dict[str, Any]:
+    if payload.connection_type == "research_export":
+        raise HTTPException(422, "Use WaveRR Research Sync authorization.")
     if payload.connection_type == "bridge_installation" and (
         payload.provider != "ninjatrader"
         or payload.account_id is not None
@@ -1921,6 +1924,10 @@ def broker_bridge_heartbeat(
     metadata["legacy_pending_uploads"] = payload.legacy_pending_uploads
     metadata["last_failure_code"] = payload.last_failure_code
     metadata["last_failure_at"] = _timestamp(payload.last_failure_at)
+    if payload.reconciliation_records is not None:
+        metadata["reconciliation_records"] = payload.reconciliation_records
+    if payload.last_attempted_upload_at is not None:
+        metadata["last_attempted_upload_at"] = _timestamp(payload.last_attempted_upload_at)
     connection.metadata_json = metadata
     db.commit()
     db.refresh(connection)
@@ -1994,7 +2001,7 @@ def broker_bridge_execution_batch_complete(
             "completed_at": completed["completed_at"],
         }
     if active.get("id") != str(payload.batch_id):
-        raise HTTPException(409, "Execution replay batch is not the active account batch.")
+        raise HTTPException(409, {"code": "replay_batch_inactive", "message": "Execution replay batch is not active."})
     expected_ids = set(active.get("expected_execution_ids") or [])
     expected_ids.update(payload.expected_execution_ids)
     received = db.execute(
@@ -2057,17 +2064,17 @@ def _bridge_source_connection(
     source_account_name: str | None,
 ) -> BrokerConnection:
     if installation.status == "removed":
-        raise HTTPException(403, "Bridge installation is disconnected.")
+        raise HTTPException(403, {"code": "source_disconnected", "message": "Bridge installation is disconnected."})
     if installation.connection_type != "bridge_installation":
         db.refresh(installation, with_for_update=True)
         if installation.status == "removed":
-            raise HTTPException(403, "Bridge connection is disconnected.")
+            raise HTTPException(403, {"code": "source_disconnected", "message": "Bridge connection is disconnected."})
         if (
             source_account_name
             and installation.external_account_id
             and (source_account_name.casefold() != installation.external_account_id.casefold())
         ):
-            raise HTTPException(403, "Source account does not match this legacy connection.")
+            raise HTTPException(403, {"code": "source_mismatch", "message": "Source account does not match this legacy connection."})
         return installation
     if not source_namespace or not source_account_name:
         raise HTTPException(422, "Source connection and account identity are required.")
@@ -2079,8 +2086,10 @@ def _bridge_source_connection(
             BrokerConnection.user_id == installation.user_id,
         ).with_for_update().execution_options(populate_existing=True)
     )
-    if source is None or source.status == "removed" or source.account_id is None:
-        raise HTTPException(409, "Source account is pending approval or disconnected.")
+    if source is not None and source.status == "removed":
+        raise HTTPException(409, {"code": "source_disconnected", "message": "Source account is disconnected."})
+    if source is None or source.account_id is None:
+        raise HTTPException(409, {"code": "source_pending", "message": "Source account awaits approval."})
     return source
 
 
@@ -2090,8 +2099,11 @@ def broker_bridge_discover_account(
     db: Db,
     connection: BridgeConnectionAuth,
 ) -> dict[str, Any]:
-    if connection.connection_type != "bridge_installation" or connection.status == "removed":
-        raise HTTPException(409, "Discovery requires an active installation key.")
+    if connection.status == "removed":
+        raise HTTPException(409, {"code": "source_disconnected", "message": "Bridge installation is disconnected."})
+    if connection.connection_type != "bridge_installation":
+        source = _bridge_source_connection(db, connection, payload.source_namespace, payload.source_account_name)
+        return {"status": source.status, "approved": source.account_id is not None}
     source = db.scalar(
         select(BrokerConnection).where(
             BrokerConnection.installation_id == connection.id,
@@ -2249,25 +2261,29 @@ def broker_bridge_execution(
         )
     )
     if existing is not None:
-        if payload.commission is not None:
-            stored_at = _as_aware_utc(existing.executed_at)
-            reported_at = _as_aware_utc(payload.executed_at)
-            matches_execution = (
-                stored_at == reported_at
-                and existing.quantity == payload.quantity
-                and existing.price == payload.price
-                and existing.currency == payload.currency.upper()
-                and (existing.side in {"buy", "long"}) == (payload.side in {"buy", "long"})
-                and canonical_contract_key(existing.symbol, stored_at)
-                == canonical_contract_key(payload.symbol, reported_at)
-            )
-            if not matches_execution or (
-                existing.commission is not None and existing.commission != payload.commission
-            ):
-                raise HTTPException(409, "Conflicting execution or commission evidence requires reconciliation.")
-            if existing.commission is None:
-                existing.commission = payload.commission
-                db.flush()
+        stored_at = _as_aware_utc(existing.executed_at)
+        reported_at = _as_aware_utc(payload.executed_at)
+        matches_execution = (
+            stored_at == reported_at
+            and existing.account_id == connection.account_id
+            and existing.quantity == payload.quantity
+            and existing.price == payload.price
+            and existing.currency == payload.currency.upper()
+            and (existing.side in {"buy", "long"}) == (payload.side in {"buy", "long"})
+            and canonical_contract_key(existing.symbol, stored_at)
+            == canonical_contract_key(payload.symbol, reported_at)
+        )
+        if not matches_execution or (
+            payload.commission is not None and existing.commission is not None
+            and existing.commission != payload.commission
+        ):
+            raise HTTPException(409, {
+                "code": "execution_conflict",
+                "message": "Conflicting execution or commission evidence requires reconciliation.",
+            })
+        if payload.commission is not None and existing.commission is None:
+            existing.commission = payload.commission
+            db.flush()
         created_trades = (
             materialize_closed_trades(db, connection, symbol=existing.symbol)
             if existing.ingest_status != "needs_reconciliation"

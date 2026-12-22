@@ -34,6 +34,7 @@ def bridge_health(*, status: str, last_seen_at, last_sync_at, metadata: dict[str
             "source_discovery_state": discovery_state, "last_account_discovery_at": seen.isoformat() if seen else None, "last_successful_ingestion_at": success.isoformat() if success else None,
             "last_attempted_ingestion_at": metadata.get("last_attempted_upload_at"),
             "pending_uploads": pending, "legacy_pending_uploads": legacy,
+            "reconciliation_records": metadata.get("reconciliation_records"),
             "failure_state": failure_state, "failure_scope": "INSTALLATION" if source_metadata is not None else "CONNECTION",
             "last_failure_code": failure, "last_failure_at": failed.isoformat() if failed else None,
             "active_replay_batch": bool(active_batch),

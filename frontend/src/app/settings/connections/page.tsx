@@ -22,11 +22,30 @@ type Connection = {
     last_replay_last_execution_at: string | null;
     known_missing_replay_executions: number | null;
     active_replay_batch: boolean;
+    reconciliation_records?: number | null;
+    last_attempted_ingestion_at?: string | null;
   };
 };
 type Issued = { connection_id: string; bridge_token: string };
 type ImportSession = { id: string; account_id: string | null; status: string; committed_at: string | null; warnings: number; summary: { preview?: { coverage?: { start: string | null; end: string | null } } } };
 const time = (value: string | null) => value ? new Date(value).toLocaleString() : "Never";
+const bridgeFailureLabels: Record<string, string> = {
+  authentication_required: "Authentication requires attention",
+  network_failure: "Network interruption",
+  rate_limited: "Rate limited",
+  backend_unavailable: "JournalMe API unavailable",
+  source_disconnected: "Source disconnected",
+  source_pending: "Account awaits authorization",
+  source_mismatch: "Source identity requires review",
+  execution_conflict: "Execution evidence conflicts",
+  invalid_payload: "Invalid upload",
+  replay_batch_incomplete: "Replay still expects executions",
+  replay_batch_inactive: "Replay needs a new session check",
+  acknowledgment_unverified: "Upload receipt could not be verified",
+  unexpected_response: "Unexpected upload response",
+  delivery_error: "Upload could not be completed",
+  queue_io_failure: "The local queue could not be updated",
+};
 function health(item: Connection) {
   if (item.status === "removed") return "Disconnected";
   if (item.status === "pending") return "Pending approval";
@@ -111,7 +130,9 @@ export default function ConnectionsPage() {
             <div className={styles.metrics}><div><span>Last bridge contact</span><strong>{time(item.last_seen_at)}</strong></div><div><span>Authorized accounts</span><strong>{children.filter(c => c.account_id && c.status !== "removed").length}</strong></div><div><span>Pending approval</span><strong>{children.filter(c => !c.account_id && c.status !== "removed").length}</strong></div><div><span>Queued uploads</span><strong>{item.metadata_json?.pending_uploads == null && item.metadata_json?.legacy_pending_uploads == null ? "Awaiting report" : (item.metadata_json?.pending_uploads ?? 0) + (item.metadata_json?.legacy_pending_uploads ?? 0)}</strong></div><div><span>Last fill sync</span><strong>{time(children.map(c => c.last_sync_at).filter(Boolean).sort().at(-1) ?? null)}</strong></div></div>
             <div className={styles.actions}><button className="button" disabled={busy !== null} onClick={() => void issueKey(item)}>{item.bridge_key_configured ? "Rotate key" : "Pair / generate key"}</button><button className="button quiet" disabled={busy !== null} onClick={() => setConfirm(item)}>Disconnect installation</button></div>
             <small className={styles.help}>Key {item.bridge_key_configured ? `configured ${time(item.bridge_token_created_at)}` : "not configured"}. Rotation immediately invalidates the previous key.</small>
-            {item.metadata_json?.last_failure_code && <small className={styles.help}>Last recorded upload failure: {item.metadata_json.last_failure_code} at {time(item.metadata_json.last_failure_at ?? null)}. Later source syncs are shown above; this installation-level history does not establish an ongoing failure or complete execution coverage.</small>}
+            {item.health?.reconciliation_records != null && <small className={styles.help}>Local records requiring review: {item.health.reconciliation_records}.</small>}
+            {item.health?.last_attempted_ingestion_at && <small className={styles.help}>Last upload attempt {time(item.health.last_attempted_ingestion_at)}.</small>}
+            {item.metadata_json?.last_failure_code && <small className={styles.help}>Last recorded upload failure: {bridgeFailureLabels[item.metadata_json.last_failure_code] ?? "Older bridge upload failure"} at {time(item.metadata_json.last_failure_at ?? null)}.</small>}
           </div>;
         })}
       </section>

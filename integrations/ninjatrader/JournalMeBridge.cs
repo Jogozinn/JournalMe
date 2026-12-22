@@ -5,7 +5,9 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net;
+using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
@@ -21,21 +23,22 @@ namespace NinjaTrader.NinjaScript.AddOns
 {
     public class JournalMeBridge : AddOnBase
     {
-        private const string BridgeVersion = "0.9.0";
+        private const string BridgeVersion = "0.9.1";
         private readonly HashSet<Account> subscribedAccounts = new HashSet<Account>();
         private readonly object subscriptionsLock = new object();
         private readonly Dictionary<Account, string> sourceNamespaces = new Dictionary<Account, string>();
         private readonly object queueLock = new object();
         private readonly object snapshotLock = new object();
-        private readonly Dictionary<string, DateTime> retryAfterUtc = new Dictionary<string, DateTime>();
+        private readonly HashSet<string> approvedSources = new HashSet<string>(StringComparer.Ordinal);
+        private readonly HashSet<string> initializedSources = new HashSet<string>(StringComparer.Ordinal);
         private readonly Dictionary<string, PendingReplayBatch> pendingReplayBatches = new Dictionary<string, PendingReplayBatch>();
         private string lastFailureCode;
         private DateTime lastFailureUtc = DateTime.MinValue;
+        private DateTime lastAttemptUtc = DateTime.MinValue;
         private readonly Dictionary<Account, DateTime> lastSnapshotSentUtc = new Dictionary<Account, DateTime>();
         private readonly Dictionary<Account, string> lastSnapshotFingerprint = new Dictionary<Account, string>();
         private Timer heartbeatTimer;
         private int queueFlushRunning;
-        private readonly Dictionary<string, int> retryFailures = new Dictionary<string, int>();
         private int heartbeatRunning;
         private bool started;
         private BridgeConfig config;
@@ -66,6 +69,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             }
 
             started = true;
+            LoadPendingReplayBatches();
             Account.AccountStatusUpdate += OnAccountStatusUpdate;
             SubscribeExistingAccounts();
             heartbeatTimer = new Timer(_ => Task.Run(() => Heartbeat()), null, TimeSpan.Zero, TimeSpan.FromSeconds(60));
@@ -102,18 +106,12 @@ namespace NinjaTrader.NinjaScript.AddOns
                 account.AccountItemUpdate += OnAccountItemUpdate;
                 subscribedAccounts.Add(account);
             }
-            Task.Run(() =>
-            {
-                DiscoverAccount(account);
-                ReplayCurrentSession(account);
-                SendAccountSnapshot(account, true);
-            });
         }
 
         private void ReplayCurrentSession(Account account)
         {
             string sourceNamespace = SourceNamespace(account);
-            if (sourceNamespace == null)
+            if (sourceNamespace == null || !IsApproved(account, sourceNamespace) || !IsBrokerConnected(account))
                 return;
             // The documented collection contains only current-session executions.
             try
@@ -123,25 +121,36 @@ namespace NinjaTrader.NinjaScript.AddOns
                     executions = account.Executions.ToArray();
 
                 string sourceKey = config.InstallationId + "|" + sourceNamespace + "|" + account.Name;
-                string batchId = Guid.NewGuid().ToString("D");
-                string[] expectedIds = executions
-                    .Where(execution => execution != null && NormalizeSide(execution) != null)
-                    .Select(ExternalExecutionId)
-                    .Distinct(StringComparer.Ordinal)
-                    .ToArray();
-                string batchJson = ExecutionBatchJson(sourceNamespace, account.Name, batchId, expectedIds);
+                PendingReplayBatch batch;
+                lock (queueLock)
+                {
+                    if (!pendingReplayBatches.TryGetValue(sourceKey, out batch))
+                    {
+                        string batchId = Guid.NewGuid().ToString("D");
+                        string[] expectedIds = executions
+                            .Where(execution => execution != null && NormalizeSide(execution) != null)
+                            .Select(ExternalExecutionId)
+                            .Distinct(StringComparer.Ordinal)
+                            .ToArray();
+                        batch = new PendingReplayBatch(batchId,
+                            ExecutionBatchJson(sourceNamespace, account.Name, batchId, expectedIds), expectedIds);
+                        SaveReplayBatch(sourceKey, batch);
+                        pendingReplayBatches[sourceKey] = batch;
+                    }
+                }
                 bool retryable;
                 string error;
-                if (!PostJson("/broker-bridge/execution-batches/start", batchJson, out retryable, out error))
+                if (!PostJson("/broker-bridge/execution-batches/start", batch.Json, out retryable, out error))
                 {
-                    Write("SESSION_REPLAY_HELD|account=" + account.Name + "|batch_start=" + error);
+                    lock (subscriptionsLock)
+                        initializedSources.Remove(sourceKey);
+                    RecordFailure(error);
+                    Write("SESSION_REPLAY_HELD|batch_start=" + error);
                     return;
                 }
-                lock (queueLock)
-                    pendingReplayBatches[sourceKey] = new PendingReplayBatch(
-                        batchId, batchJson, expectedIds);
                 foreach (Execution execution in executions)
-                    ProcessExecution(execution, execution.Quantity, execution.Price);
+                    if (execution != null)
+                        ProcessExecution(execution, execution.Quantity, execution.Price);
                 FlushQueue();
             }
             catch (Exception ex) { Write("SESSION_REPLAY_ERROR|" + ex.GetType().Name); }
@@ -152,7 +161,10 @@ namespace NinjaTrader.NinjaScript.AddOns
             if (e == null || e.Account == null)
                 return;
             SubscribeAccount(e.Account);
-            Task.Run(() => { DiscoverAccount(e.Account); ReplayCurrentSession(e.Account); });
+            string sourceNamespace = SourceNamespace(e.Account);
+            if (sourceNamespace != null)
+                lock (subscriptionsLock)
+                    initializedSources.Remove(SourceKey(e.Account, sourceNamespace));
         }
 
         private void OnExecutionUpdate(object sender, ExecutionEventArgs e)
@@ -169,12 +181,12 @@ namespace NinjaTrader.NinjaScript.AddOns
                  !string.Equals(execution.Account.Name, config.AccountName, StringComparison.OrdinalIgnoreCase)))
                 return;
             string sourceNamespace = SourceNamespace(execution.Account);
-            if (sourceNamespace == null)
-                sourceNamespace = ""; // Retain an unresolved fill locally for review.
+            if (sourceNamespace == null || !IsApproved(execution.Account, sourceNamespace))
+                return;
             string side = NormalizeSide(execution);
             if (side == null)
             {
-                Write("SKIP|unsupported order action for execution=" + execution.ExecutionId);
+                Write("SKIP|unsupported_execution_side");
                 return;
             }
 
@@ -244,16 +256,67 @@ namespace NinjaTrader.NinjaScript.AddOns
             }
         }
 
+        private string SourceKey(Account account, string sourceNamespace)
+        {
+            return config.InstallationId + "|" + sourceNamespace + "|" + account.Name;
+        }
+
+        private bool IsApproved(Account account, string sourceNamespace)
+        {
+            lock (subscriptionsLock)
+                return approvedSources.Contains(SourceKey(account, sourceNamespace));
+        }
+
+        private static bool IsBrokerConnected(Account account)
+        {
+            return account.Connection != null && account.Connection.Status == ConnectionStatus.Connected;
+        }
+
+        private void RecordFailure(string error)
+        {
+            lock (queueLock)
+            {
+                lastFailureCode = error;
+                lastFailureUtc = DateTime.UtcNow;
+            }
+        }
+
         private void DiscoverAccount(Account account)
         {
             string sourceNamespace = SourceNamespace(account);
             if (sourceNamespace == null)
                 return;
             bool retryable;
-            string error;
+            string error, response;
             string json = "{" + JsonPair("source_namespace", sourceNamespace) + "," +
                 JsonPair("source_account_name", account.Name) + "}";
-            PostJson("/broker-bridge/discovered-accounts", json, out retryable, out error);
+            bool received = PostJson("/broker-bridge/discovered-accounts", json, out retryable, out error, out response);
+            string sourceKey = SourceKey(account, sourceNamespace);
+            bool approved = received && Regex.IsMatch(response, "\"approved\"\\s*:\\s*true\\b");
+            bool initialize = false;
+            lock (subscriptionsLock)
+            {
+                if (approved)
+                {
+                    approvedSources.Add(sourceKey);
+                    if (IsBrokerConnected(account))
+                        initialize = initializedSources.Add(sourceKey);
+                    else
+                        initializedSources.Remove(sourceKey);
+                }
+                else if (received || error == "authentication_required" || error == "source_disconnected")
+                {
+                    approvedSources.Remove(sourceKey);
+                    initializedSources.Remove(sourceKey);
+                }
+            }
+            if (initialize)
+            {
+                ReplayCurrentSession(account);
+                SendAccountSnapshot(account, true);
+            }
+            else if (approved)
+                SendAccountSnapshot(account, false);
         }
 
         private void Heartbeat()
@@ -267,15 +330,22 @@ namespace NinjaTrader.NinjaScript.AddOns
                 int legacyPending;
                 string failure;
                 DateTime failureAt;
+                DateTime attemptAt;
+                int reconciliation;
                 lock (queueLock)
                 {
                     pending = File.Exists(BridgeConfig.QueuePath) ? File.ReadAllLines(BridgeConfig.QueuePath).Length : 0;
                     legacyPending = File.Exists(BridgeConfig.LegacyQueuePath) ? File.ReadAllLines(BridgeConfig.LegacyQueuePath).Length : 0;
                     failure = lastFailureCode;
                     failureAt = lastFailureUtc;
+                    attemptAt = lastAttemptUtc;
+                    reconciliation = Directory.Exists(BridgeConfig.ReconciliationPath)
+                        ? Directory.GetFiles(BridgeConfig.ReconciliationPath, "*.record").Length : 0;
                 }
                 string payload = "{" + JsonNumber("pending_uploads", pending) + "," +
                     JsonNumber("legacy_pending_uploads", legacyPending) + "," +
+                    JsonNumber("reconciliation_records", reconciliation) + "," +
+                    (attemptAt == DateTime.MinValue ? "\"last_attempted_upload_at\":null" : JsonPair("last_attempted_upload_at", attemptAt.ToString("O", CultureInfo.InvariantCulture))) + "," +
                     (failure == null ? "\"last_failure_code\":null" : JsonPair("last_failure_code", failure)) + "," +
                     (failureAt == DateTime.MinValue ? "\"last_failure_at\":null" : JsonPair("last_failure_at", failureAt.ToString("O", CultureInfo.InvariantCulture))) + "}";
                 bool retryable;
@@ -290,8 +360,12 @@ namespace NinjaTrader.NinjaScript.AddOns
                     FlushQueue();
                     FlushLegacyQueue();
                 }
-                else if (!retryable)
+                else
+                {
+                    if (error == "authentication_required" || error == "source_disconnected")
+                        lock (subscriptionsLock) { approvedSources.Clear(); initializedSources.Clear(); }
                     Write("HEARTBEAT_ERROR|" + error);
+                }
             }
             finally { Interlocked.Exchange(ref heartbeatRunning, 0); }
         }
@@ -299,11 +373,11 @@ namespace NinjaTrader.NinjaScript.AddOns
         private void SendAccountSnapshot(Account account, bool force)
         {
             string sourceNamespace = SourceNamespace(account);
-            if (sourceNamespace == null)
+            if (sourceNamespace == null || !IsApproved(account, sourceNamespace) || !IsBrokerConnected(account))
                 return;
             lock (snapshotLock)
             {
-                DateTime lastSent;
+                DateTime lastSent = DateTime.MinValue;
                 if (!force && lastSnapshotSentUtc.TryGetValue(account, out lastSent) &&
                     DateTime.UtcNow - lastSent < TimeSpan.FromSeconds(15))
                     return;
@@ -314,7 +388,8 @@ namespace NinjaTrader.NinjaScript.AddOns
                 string unrealized = SafeAccountValue(account, AccountItem.UnrealizedProfitLoss);
                 string fingerprint = cash + "|" + net + "|" + realized + "|" + unrealized;
                 string previous;
-                if (!force && lastSnapshotFingerprint.TryGetValue(account, out previous) && fingerprint == previous)
+                if (!force && lastSnapshotFingerprint.TryGetValue(account, out previous) && fingerprint == previous
+                    && DateTime.UtcNow - lastSent < TimeSpan.FromMinutes(3))
                     return;
 
                 string json = "{" +
@@ -333,6 +408,8 @@ namespace NinjaTrader.NinjaScript.AddOns
                     lastSnapshotSentUtc[account] = DateTime.UtcNow;
                     lastSnapshotFingerprint[account] = fingerprint;
                 }
+                else
+                    RecordFailure(error);
             }
         }
 
@@ -353,8 +430,25 @@ namespace NinjaTrader.NinjaScript.AddOns
 
         private bool PostJson(string path, string json, out bool retryable, out string error)
         {
+            string response;
+            return PostJson(path, json, out retryable, out error, out response);
+        }
+
+        private static string ReadResponse(HttpWebResponse response)
+        {
+            using (var reader = new StreamReader(response.GetResponseStream()))
+            {
+                var buffer = new char[4096];
+                int length = reader.ReadBlock(buffer, 0, buffer.Length);
+                return new string(buffer, 0, length);
+            }
+        }
+
+        private bool PostJson(string path, string json, out bool retryable, out string error, out string body)
+        {
             retryable = true;
             error = "unknown";
+            body = "";
             try
             {
                 string url = config.ApiBase.TrimEnd('/') + path;
@@ -364,6 +458,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 request.Accept = "application/json";
                 request.Timeout = 10000;
                 request.ReadWriteTimeout = 10000;
+                request.AllowAutoRedirect = false;
                 request.Headers[HttpRequestHeader.Authorization] = "Bearer " + config.BridgeToken;
                 byte[] data = Encoding.UTF8.GetBytes(json);
                 request.ContentLength = data.Length;
@@ -372,8 +467,19 @@ namespace NinjaTrader.NinjaScript.AddOns
                 using (HttpWebResponse response = (HttpWebResponse)request.GetResponse())
                 {
                     int code = (int)response.StatusCode;
+                    body = ReadResponse(response);
                     if (code >= 200 && code < 300)
+                    {
+                        if (path == "/broker-bridge/executions" &&
+                            !Regex.IsMatch(body, "\"id\"\\s*:\\s*\"[0-9a-fA-F-]{36}\""))
+                        {
+                            error = "acknowledgment_unverified";
+                            return false;
+                        }
+                        error = Regex.IsMatch(body, "\"duplicate\"\\s*:\\s*true\\b")
+                            ? "duplicate_acknowledged" : "delivered";
                         return true;
+                    }
                     retryable = code >= 500;
                     error = "HTTP " + code.ToString(CultureInfo.InvariantCulture);
                     return false;
@@ -384,21 +490,54 @@ namespace NinjaTrader.NinjaScript.AddOns
                 HttpWebResponse response = ex.Response as HttpWebResponse;
                 if (response != null)
                 {
-                    int code = (int)response.StatusCode;
-                    retryable = code >= 500 || code == 408 || code == 429;
-                    error = "HTTP " + code.ToString(CultureInfo.InvariantCulture);
+                    using (response)
+                    {
+                        int code = (int)response.StatusCode;
+                        retryable = code >= 500 || code == 408 || code == 429;
+                        error = code == 401 ? "authentication_required"
+                            : code == 429 ? "rate_limited"
+                            : code >= 500 ? "backend_unavailable"
+                            : code == 408 ? "network_failure"
+                            : code == 422 ? "invalid_payload" : "unexpected_response";
+                        try
+                        {
+                            var match = Regex.Match(ReadResponse(response),
+                                "\"code\"\\s*:\\s*\"(source_pending|source_disconnected|source_mismatch|execution_conflict|replay_batch_incomplete|replay_batch_inactive)\"");
+                            if (match.Success)
+                                error = match.Groups[1].Value;
+                        }
+                        catch (IOException) { }
+                        catch (WebException) { }
+                        if (code == 429)
+                        {
+                            string retryAfter = response.Headers["Retry-After"];
+                            DateTime next = DateTime.UtcNow.AddMinutes(1);
+                            int delay;
+                            DateTime absolute;
+                            if (int.TryParse(retryAfter, NumberStyles.None, CultureInfo.InvariantCulture, out delay))
+                                next = DateTime.UtcNow.AddSeconds(Math.Max(1, Math.Min(delay, 3600)));
+                            else if (DateTime.TryParse(retryAfter, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal, out absolute))
+                                next = absolute < DateTime.UtcNow.AddHours(1) ? absolute : DateTime.UtcNow.AddHours(1);
+                            try
+                            {
+                                WriteDurable(Path.Combine(BridgeConfig.RetryPath, "rate-limit"),
+                                    next.ToString("O", CultureInfo.InvariantCulture));
+                            }
+                            catch (IOException) { }
+                        }
+                    }
                 }
                 else
                 {
                     retryable = true;
-                    error = ex.Status.ToString();
+                    error = "network_failure";
                 }
                 return false;
             }
-            catch (Exception ex)
+            catch (Exception)
             {
                 retryable = true;
-                error = ex.GetType().Name;
+                error = "delivery_error";
                 return false;
             }
         }
@@ -412,7 +551,70 @@ namespace NinjaTrader.NinjaScript.AddOns
                     Convert.ToBase64String(Encoding.UTF8.GetBytes(json));
                 if (File.Exists(BridgeConfig.QueuePath) && File.ReadAllLines(BridgeConfig.QueuePath).Contains(line))
                     return;
-                File.AppendAllText(BridgeConfig.QueuePath, line + Environment.NewLine);
+                using (var stream = new FileStream(BridgeConfig.QueuePath, FileMode.Append, FileAccess.Write, FileShare.Read))
+                {
+                    byte[] bytes = Encoding.UTF8.GetBytes(line + Environment.NewLine);
+                    stream.Write(bytes, 0, bytes.Length);
+                    stream.Flush(true);
+                }
+            }
+        }
+
+        private static string RecordId(string value)
+        {
+            using (var sha = SHA256.Create())
+                return BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(value))).Replace("-", "");
+        }
+
+        private static void WriteDurable(string path, string value)
+        {
+            WriteDurable(path, Encoding.UTF8.GetBytes(value));
+        }
+
+        private static void WriteDurable(string path, byte[] bytes)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(path));
+            string temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                stream.Write(bytes, 0, bytes.Length);
+                stream.Flush(true);
+            }
+            if (File.Exists(path))
+                File.Replace(temporary, path, null);
+            else
+                File.Move(temporary, path);
+        }
+
+        private static void PreserveForReview(string line, string recordId, string code)
+        {
+            string target = Path.Combine(BridgeConfig.ReconciliationPath, recordId + ".record");
+            if (!File.Exists(target))
+                WriteDurable(target, code + "\n" + DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture) + "\n" + line);
+        }
+
+        private static string ReplayPath(string sourceKey)
+        {
+            return Path.Combine(BridgeConfig.ReplayPath, RecordId(sourceKey) + ".batch");
+        }
+
+        private static void SaveReplayBatch(string sourceKey, PendingReplayBatch batch)
+        {
+            WriteDurable(ReplayPath(sourceKey), sourceKey + "\n" + batch.BatchId + "\n" + batch.Json);
+        }
+
+        private void LoadPendingReplayBatches()
+        {
+            if (!Directory.Exists(BridgeConfig.ReplayPath))
+                return;
+            foreach (string path in Directory.GetFiles(BridgeConfig.ReplayPath, "*.batch"))
+            {
+                string[] content = File.ReadAllLines(path);
+                Guid batchId;
+                if (content.Length == 3 && Guid.TryParse(content[1], out batchId) &&
+                    content[0].StartsWith(config.InstallationId + "|", StringComparison.Ordinal) &&
+                    string.Equals(path, ReplayPath(content[0]), StringComparison.OrdinalIgnoreCase))
+                    pendingReplayBatches[content[0]] = new PendingReplayBatch(content[1], content[2], new string[0]);
             }
         }
 
@@ -424,11 +626,18 @@ namespace NinjaTrader.NinjaScript.AddOns
             {
                 string[] lines;
                 lock (queueLock)
+                {
                     lines = File.Exists(BridgeConfig.QueuePath)
                         ? File.ReadAllLines(BridgeConfig.QueuePath)
                         : new string[0];
+                    string original = Path.Combine(BridgeConfig.ReconciliationPath, "bridge-queue-v2.original.txt");
+                    if (lines.Length > 0 && !File.Exists(original))
+                        WriteDurable(original, File.ReadAllBytes(BridgeConfig.QueuePath));
+                }
 
                 var acknowledged = new HashSet<string>(StringComparer.Ordinal);
+                int delivered = 0;
+                int duplicate = 0;
                 int attempted = 0;
                 foreach (string line in lines)
                 {
@@ -436,6 +645,13 @@ namespace NinjaTrader.NinjaScript.AddOns
                         break;
                     if (string.IsNullOrWhiteSpace(line) || acknowledged.Contains(line))
                         continue;
+                    string recordId = RecordId(line);
+                    string retryPath = Path.Combine(BridgeConfig.RetryPath, recordId + ".retry");
+                    if (File.Exists(Path.Combine(BridgeConfig.ReconciliationPath, recordId + ".record")))
+                    {
+                        acknowledged.Add(line);
+                        continue;
+                    }
 
                     string sourceKey;
                     string json;
@@ -443,40 +659,91 @@ namespace NinjaTrader.NinjaScript.AddOns
                     {
                         string[] parts = line.Trim().Split(new char[] { '.' }, 2);
                         if (parts.Length != 2)
-                            continue;
+                            throw new FormatException();
                         sourceKey = Encoding.UTF8.GetString(Convert.FromBase64String(parts[0]));
                         json = Encoding.UTF8.GetString(Convert.FromBase64String(parts[1]));
                     }
-                    catch (FormatException) { continue; }
+                    catch (FormatException)
+                    {
+                        PreserveForReview(line, recordId, "invalid_queue_record");
+                        acknowledged.Add(line);
+                        continue;
+                    }
 
                     if (!sourceKey.StartsWith(config.InstallationId + "|", StringComparison.Ordinal))
+                    {
+                        PreserveForReview(line, recordId, "foreign_installation");
+                        acknowledged.Add(line);
                         continue;
+                    }
+                    string[] identity = sourceKey.Split(new[] { '|' }, 3);
+                    if (identity.Length != 3 || string.IsNullOrWhiteSpace(identity[1]) ||
+                        !json.Contains(JsonPair("source_namespace", identity[1])) ||
+                        !json.Contains(JsonPair("source_account_name", identity[2])))
+                    {
+                        PreserveForReview(line, recordId, "source_identity_unverified");
+                        acknowledged.Add(line);
+                        continue;
+                    }
+                    lock (subscriptionsLock)
+                        if (!approvedSources.Contains(sourceKey))
+                            continue;
                     DateTime retryAfter;
-                    if (retryAfterUtc.TryGetValue(sourceKey, out retryAfter) && DateTime.UtcNow < retryAfter)
+                    int failures = 0;
+                    string[] retry = File.Exists(retryPath) ? File.ReadAllLines(retryPath) : new string[0];
+                    if (retry.Length >= 2 && DateTime.TryParse(retry[0], CultureInfo.InvariantCulture,
+                        DateTimeStyles.RoundtripKind, out retryAfter) && DateTime.UtcNow < retryAfter)
                         continue;
+                    if (retry.Length >= 2)
+                        int.TryParse(retry[1], out failures);
+                    string limitPath = Path.Combine(BridgeConfig.RetryPath, "rate-limit");
+                    DateTime resumeAt;
+                    if (File.Exists(limitPath) && DateTime.TryParse(File.ReadAllText(limitPath), CultureInfo.InvariantCulture,
+                        DateTimeStyles.RoundtripKind, out resumeAt) && DateTime.UtcNow < resumeAt)
+                        break;
 
                     attempted++;
+                    lock (queueLock)
+                        lastAttemptUtc = DateTime.UtcNow;
                     bool retryable;
                     string error;
                     if (PostJson("/broker-bridge/executions", json, out retryable, out error))
                     {
                         acknowledged.Add(line);
-                        retryAfterUtc.Remove(sourceKey);
-                        retryFailures.Remove(sourceKey);
+                        delivered++;
+                        if (error == "duplicate_acknowledged")
+                            duplicate++;
+                        File.Delete(retryPath);
                         continue;
                     }
 
-                    int failures;
-                    retryFailures.TryGetValue(sourceKey, out failures);
-                    failures = Math.Min(failures + 1, 4);
-                    retryFailures[sourceKey] = failures;
                     DateTime failedAt = DateTime.UtcNow;
-                    retryAfterUtc[sourceKey] = failedAt.AddSeconds(retryable ? 30 * (1 << (failures - 1)) : 60);
+                    if (error == "execution_conflict" || error == "source_mismatch" || error == "invalid_payload")
+                    {
+                        PreserveForReview(line, recordId, error);
+                        acknowledged.Add(line);
+                        File.Delete(retryPath);
+                    }
+                    else
+                    {
+                        failures = Math.Max(1, Math.Min(failures + 1, 5));
+                        int seconds = Math.Min(300, 30 * (1 << (failures - 1)));
+                        WriteDurable(retryPath, failedAt.AddSeconds(seconds).ToString("O", CultureInfo.InvariantCulture)
+                            + "\n" + failures.ToString(CultureInfo.InvariantCulture) + "\n" + error);
+                    }
+                    if (error == "source_pending" || error == "source_disconnected" || error == "authentication_required")
+                        lock (subscriptionsLock)
+                        {
+                            approvedSources.Remove(sourceKey);
+                            initializedSources.Remove(sourceKey);
+                        }
                     lock (queueLock)
                     {
                         lastFailureCode = error;
                         lastFailureUtc = failedAt;
                     }
+                    if (error == "rate_limited" || error == "authentication_required")
+                        break;
                 }
 
                 if (acknowledged.Count > 0)
@@ -490,14 +757,22 @@ namespace NinjaTrader.NinjaScript.AddOns
                             File.Delete(BridgeConfig.QueuePath);
                         else
                         {
-                            string temporary = BridgeConfig.QueuePath + ".tmp";
-                            File.WriteAllLines(temporary, remaining);
-                            File.Replace(temporary, BridgeConfig.QueuePath, null);
+                            WriteDurable(BridgeConfig.QueuePath, string.Join(Environment.NewLine, remaining) + Environment.NewLine);
                         }
                     }
-                    Write("QUEUE_FLUSHED|count=" + acknowledged.Count.ToString(CultureInfo.InvariantCulture));
+                    Write("QUEUE_FLUSHED|delivered=" + delivered.ToString(CultureInfo.InvariantCulture)
+                        + "|duplicates=" + duplicate.ToString(CultureInfo.InvariantCulture)
+                        + "|preserved_for_review=" + (acknowledged.Count - delivered).ToString(CultureInfo.InvariantCulture));
                 }
                 TryCompleteReplayBatches();
+            }
+            catch (IOException)
+            {
+                lock (queueLock)
+                {
+                    lastFailureCode = "queue_io_failure";
+                    lastFailureUtc = DateTime.UtcNow;
+                }
             }
             finally { Interlocked.Exchange(ref queueFlushRunning, 0); }
         }
@@ -509,19 +784,28 @@ namespace NinjaTrader.NinjaScript.AddOns
                 batches = pendingReplayBatches.ToArray();
             foreach (KeyValuePair<string, PendingReplayBatch> item in batches)
             {
+                lock (subscriptionsLock)
+                    if (!approvedSources.Contains(item.Key))
+                        continue;
                 if (HasQueuedSourceItems(item.Key))
                     continue;
                 bool retryable;
                 string error;
                 if (!PostJson("/broker-bridge/execution-batches/complete", item.Value.Json,
                     out retryable, out error))
-                    continue; // The server reports exactly which expected fills are still absent.
+                {
+                    RecordFailure(error);
+                    continue;
+                }
                 lock (queueLock)
                 {
                     PendingReplayBatch current;
                     if (pendingReplayBatches.TryGetValue(item.Key, out current) &&
                         current.BatchId == item.Value.BatchId)
+                    {
+                        File.Delete(ReplayPath(item.Key));
                         pendingReplayBatches.Remove(item.Key);
+                    }
                 }
                 Write("SESSION_REPLAY_COMPLETE|batch=" + item.Value.BatchId +
                     "|fills=" + item.Value.ExpectedExecutionIds.Length.ToString(CultureInfo.InvariantCulture));
@@ -718,6 +1002,9 @@ namespace NinjaTrader.NinjaScript.AddOns
             public static string DataDirectory { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "JournalMe"); } }
             public static string ConfigPath { get { return Path.Combine(DataDirectory, "bridge.conf"); } }
             public static string QueuePath { get { return Path.Combine(DataDirectory, "bridge-queue-v2.txt"); } }
+            public static string RetryPath { get { return Path.Combine(DataDirectory, "bridge-retry"); } }
+            public static string ReplayPath { get { return Path.Combine(DataDirectory, "bridge-replay"); } }
+            public static string ReconciliationPath { get { return Path.Combine(DataDirectory, "bridge-reconciliation"); } }
             public static string LegacyQueuePath { get { return Path.Combine(DataDirectory, "bridge-queue.txt"); } }
 
             public static BridgeConfig Load()

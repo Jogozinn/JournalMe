@@ -174,6 +174,11 @@ def test_live_execution_round_trip_materializes_trade_and_deduplicates() -> None
     assert trade.fees == Decimal("1.50")
     assert trade.net_pnl == Decimal("1.50")
     assert trade.reconciliation_status == "live_stream_unverified"
+    conflicting = client.post(
+        "/api/v1/broker-bridge/executions", json={**exit_payload, "price": "30678"}, headers=headers,
+    )
+    assert conflicting.status_code == 409
+    assert conflicting.json()["detail"]["code"] == "execution_conflict"
 
     stored_connection = db.get(BrokerConnection, UUID(connection["id"]))
     assert stored_connection is not None

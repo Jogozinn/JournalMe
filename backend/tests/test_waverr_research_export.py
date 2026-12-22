@@ -1,7 +1,8 @@
 import io
 import json
 import zipfile
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from uuid import uuid4
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -13,7 +14,8 @@ from app.api import phase2
 from app.api import router as api_router
 from app.auth import get_current_user
 from app.database import Base, get_db
-from app.models import AccountType, CaptureEvent, TradingAccount, TradingEpisode, User
+from app.models import AccountType, BrokerConnection, CaptureEvent, TradingAccount, TradingEpisode, User
+from app.services.research_sync_auth import owner_grant
 from app.storage import LocalFileStorage
 
 
@@ -119,6 +121,47 @@ def test_waverr_research_pack_preserves_live_timeline_and_screenshot(tmp_path, m
     changed = client.get(sync_path, headers=headers)
     assert changed.status_code == 200, changed.text
     assert changed.headers["ETag"] != initial.headers["ETag"]
+
+    issued = client.post("/api/v1/research-sync/authorization", json={"account_ids": [str(account_id)]})
+    assert issued.status_code == 200, issued.text
+    scoped = {"Authorization": f"Bearer {issued.json()['credential']}"}
+    with Session(engine) as db:
+        grant = owner_grant(db, db.get(User, user_id))
+        earlier_expiry = datetime.now(timezone.utc) + timedelta(minutes=10)
+        grant.metadata_json = {**grant.metadata_json, "expires_at": earlier_expiry.isoformat()}
+        db.commit()
+    lease = client.post("/api/v1/research-sync/lease", headers=scoped)
+    assert lease.status_code == 200, lease.text
+    assert lease.json()["account_ids"] == [str(account_id)]
+    assert datetime.fromisoformat(lease.json()["expires_at"]) > earlier_expiry
+    unknown_account = uuid4()
+    assert client.get(f"/api/v1/research-sync/pack?account_id={unknown_account}", headers=scoped).status_code == 404
+    assert client.post("/api/v1/research-sync/authorization", json={"account_ids": [str(unknown_account)]}).status_code == 404
+    assert all(row["connection_type"] != "research_export" for row in client.get("/api/v1/broker-connections").json())
+    path = f"/api/v1/research-sync/pack?account_id={account_id}"
+    first = client.post(path, headers=scoped, json={"known_media": []})
+    assert first.status_code == 200, first.text
+    with zipfile.ZipFile(io.BytesIO(first.content)) as bundle:
+        refs = json.loads(bundle.read("manifest.json"))["transport_media_refs"]
+        member, asset = next(iter(refs.items()))
+        assert bundle.read(member) == b"chart-bytes"
+    delta = client.post(path, headers=scoped, json={"known_media": [asset]})
+    assert delta.status_code == 200, delta.text
+    with zipfile.ZipFile(io.BytesIO(delta.content)) as bundle:
+        assert member not in bundle.namelist()
+        assert json.loads(bundle.read("manifest.json"))["transport_media_refs"] == refs
+    rotated = client.post("/api/v1/research-sync/authorization", json={"account_ids": [str(account_id)]})
+    assert client.get(path, headers=scoped).status_code == 401
+    scoped = {"Authorization": f"Bearer {rotated.json()['credential']}"}
+    with Session(engine) as db:
+        grant = db.query(BrokerConnection).filter_by(connection_type="research_export").one()
+        grant.metadata_json = {
+            **grant.metadata_json, "expires_at": (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat(),
+        }
+        db.commit()
+    assert client.post("/api/v1/research-sync/lease", headers=scoped).status_code == 401
+    assert client.delete("/api/v1/research-sync/authorization").status_code == 204
+    assert client.get(path, headers=scoped).status_code == 401
 
 
 def test_waverr_research_pack_includes_unjournaled_account_trade(tmp_path, monkeypatch) -> None:

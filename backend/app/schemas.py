@@ -607,5 +607,7 @@ class BrokerBridgeSourceMapping(BaseModel):
 class BrokerBridgeHeartbeat(BaseModel):
     pending_uploads: int = Field(default=0, ge=0)
     legacy_pending_uploads: int = Field(default=0, ge=0)
+    reconciliation_records: int | None = Field(default=None, ge=0)
+    last_attempted_upload_at: datetime | None = None
     last_failure_code: str | None = Field(default=None, max_length=50)
     last_failure_at: datetime | None = None

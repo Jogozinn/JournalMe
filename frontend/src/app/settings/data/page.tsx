@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 
 import { useAccount } from "@/components/account-provider";
 import { AuthenticatedDownloadLink } from "@/components/authenticated-assets";
+import { ResearchSyncSettings } from "@/components/research-sync-settings";
 import { ErrorState, PageHeader, Skeleton } from "@/components/ui";
 import { api } from "@/lib/api";
 
@@ -38,6 +39,7 @@ export default function DataSettingsPage() {
         <article className="card export-card"><p className="eyebrow">All user data</p><h2>Complete ZIP archive</h2><p>Accounts, trades, journals, playbooks, reviews, goals, audit events, and attachments.</p><AuthenticatedDownloadLink className="button primary" path="/exports/archive.zip" filename="journalme-backup.zip">Export full backup</AuthenticatedDownloadLink></article>
         <article className="card export-card"><p className="eyebrow">Current account · complete research handoff</p><h2>WaveRR Research Pack</h2><p>Exports every current trade plus fills, orders, live broker executions, Companion episodes/moments, screenshots, journals, reviews, tags, playbook links, and account context. Live decision-time evidence stays separate from hindsight.</p><AuthenticatedDownloadLink className="button primary" disabled={!account} path={account ? `/exports/waverr-research.zip?account_id=${account.id}` : ""} filename="journalme-waverr-research.zip">Export all for WaveRR</AuthenticatedDownloadLink><p className="muted" style={{ marginTop: "0.65rem" }}>After importing catch-up broker reports, run Reconcile trade history before using this pack for training or statistics.</p></article>
       </section>
+      <ResearchSyncSettings />
       <section className="card backup-card">
         <div className="section-title">
           <div><p className="eyebrow">Canonical trade ledger</p><h2>Reconcile trade history</h2></div>

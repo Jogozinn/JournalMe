@@ -7,7 +7,7 @@ from uuid import uuid4
 
 import httpx
 
-from tools.sync_waverr_research import run_cycle
+from tools.sync_waverr_research import complete_media, run_cycle
 
 
 def test_poll_resumes_owned_accounts_independently_after_failed_import(monkeypatch):
@@ -67,3 +67,30 @@ def test_poll_resumes_owned_accounts_independently_after_failed_import(monkeypat
         revision = "corrected"
         assert run_cycle(args, client, state)
         assert imported == [str(first), str(second), str(first), str(second)]
+
+
+def test_media_rehydration_reuses_cached_bytes_only_with_matching_account():
+    account = uuid4()
+    reference = "a" * 64
+    member = "episodes/source/screenshots/chart.png"
+    manifest = {"transport_media_refs": {member: reference}}
+
+    def pack(with_media: bool) -> io.BytesIO:
+        result = io.BytesIO()
+        with zipfile.ZipFile(result, "w") as archive:
+            archive.writestr("manifest.json", json.dumps(manifest))
+            if with_media:
+                archive.writestr(member, b"original screenshot")
+        return result
+
+    with sqlite3.connect(":memory:") as state:
+        state.execute(
+            "CREATE TABLE sync_media(account_id,ref,content,digest,touched,PRIMARY KEY(account_id,ref))"
+        )
+        complete_media(pack(True), manifest, state, account)
+        reconstructed = complete_media(pack(False), manifest, state, account)
+        with zipfile.ZipFile(io.BytesIO(reconstructed)) as archive:
+            assert archive.read(member) == b"original screenshot"
+        import pytest
+        with pytest.raises(ValueError, match="cached media"):
+            complete_media(pack(False), manifest, state, uuid4())

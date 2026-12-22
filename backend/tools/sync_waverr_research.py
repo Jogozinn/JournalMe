@@ -2,13 +2,18 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
+import getpass
+import hashlib
 import io
 import json
 import os
 import sqlite3
+import tempfile
 import time
 import zipfile
 from contextlib import closing
+from ctypes import wintypes
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -18,6 +23,48 @@ import httpx
 
 MAX_PACK_BYTES = 64 * 1024 * 1024
 LOOPBACK = {"localhost", "127.0.0.1", "::1"}
+
+
+class DataBlob(ctypes.Structure):
+    _fields_ = [("size", wintypes.DWORD), ("data", ctypes.POINTER(ctypes.c_ubyte))]
+
+
+def dpapi(data: bytes, *, decrypt: bool) -> bytes:
+    if os.name != "nt":
+        raise ValueError("Windows user DPAPI is required for the local credential file.")
+    source = (ctypes.c_ubyte * len(data)).from_buffer_copy(data)
+    input_blob, output_blob = DataBlob(len(data), source), DataBlob()
+    crypt = ctypes.WinDLL("crypt32", use_last_error=True)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.LocalFree.argtypes = [ctypes.c_void_p]
+    protect = crypt.CryptUnprotectData if decrypt else crypt.CryptProtectData
+    description = None if decrypt else ctypes.c_wchar_p("JournalMe research authorization")
+    if not protect(ctypes.byref(input_blob), description, None, None, None, 1, ctypes.byref(output_blob)):
+        raise ValueError("Windows could not access the research credential.")
+    try:
+        return ctypes.string_at(output_blob.data, output_blob.size)
+    finally:
+        kernel.LocalFree(output_blob.data)
+
+
+def save_credential(path: Path, journalme: str, token: str) -> None:
+    protected = dpapi(json.dumps({"endpoint": journalme, "credential": token}).encode(), decrypt=False)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
+        temporary = Path(handle.name)
+        handle.write(protected)
+        handle.flush()
+        os.fsync(handle.fileno())
+    try:
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def load_credential(path: Path, journalme: str) -> str:
+    stored = json.loads(dpapi(path.read_bytes(), decrypt=True))
+    if stored["endpoint"] != journalme:
+        raise ValueError("The research credential belongs to a different JournalMe endpoint.")
+    return stored["credential"]
 
 
 def endpoint(value: str, *, local: bool) -> str:
@@ -32,6 +79,66 @@ def endpoint(value: str, *, local: bool) -> str:
     return value.rstrip("/")
 
 
+def complete_media(
+    payload: io.BytesIO, manifest: dict, state: sqlite3.Connection, account: UUID
+) -> bytes:
+    refs = manifest.get("transport_media_refs", {})
+    if not isinstance(refs, dict) or len(refs) > 5000:
+        raise ValueError("Unexpected media manifest.")
+    if not refs:
+        return payload.getvalue()
+    with zipfile.ZipFile(payload) as source:
+        members = source.infolist()
+        if len({entry.filename for entry in members}) != len(members):
+            raise ValueError("Duplicate research pack members.")
+        if sum(entry.file_size for entry in members) > 128 * 1024 * 1024:
+            raise ValueError("Expanded transfer exceeds the media cache limit.")
+        missing = {}
+        expanded_bytes = sum(entry.file_size for entry in members)
+        for member, reference in refs.items():
+            if (not member.startswith(("episodes/", "legacy_captures/", "dataset/attachments/"))
+                    or not isinstance(reference, str) or len(reference) != 64
+                    or any(ch not in "0123456789abcdef" for ch in reference)):
+                raise ValueError("Invalid media reference.")
+            try:
+                data = source.read(member)
+            except KeyError:
+                cached = state.execute(
+                    "SELECT content,digest FROM sync_media WHERE account_id=? AND ref=?",
+                    (str(account), reference),
+                ).fetchone()
+                if not cached or hashlib.sha256(cached[0]).hexdigest() != cached[1]:
+                    state.execute("DELETE FROM sync_media WHERE account_id=? AND ref=?", (str(account), reference))
+                    raise ValueError("A cached media member is unavailable. The next poll will request it again.")
+                data = cached[0]
+                expanded_bytes += len(data)
+                if expanded_bytes > 128 * 1024 * 1024:
+                    raise ValueError("Expanded transfer exceeds the media cache limit.")
+                missing[member] = data
+            state.execute(
+                "INSERT OR REPLACE INTO sync_media VALUES(?,?,?,?,?)",
+                (str(account), reference, data, hashlib.sha256(data).hexdigest(), time.time_ns()),
+            )
+        retained_bytes = state.execute("SELECT COALESCE(SUM(length(content)),0) FROM sync_media").fetchone()[0]
+        if retained_bytes > MAX_PACK_BYTES:
+            state.execute(
+                "DELETE FROM sync_media WHERE rowid IN (SELECT rowid FROM ("
+                "SELECT rowid,SUM(length(content)) OVER (ORDER BY touched DESC,rowid DESC) AS retained "
+                "FROM sync_media) WHERE retained > ?)", (MAX_PACK_BYTES,),
+            )
+        if not missing:
+            return payload.getvalue()
+        complete = io.BytesIO()
+        with zipfile.ZipFile(complete, "w", zipfile.ZIP_DEFLATED) as bundle:
+            for entry in members:
+                bundle.writestr(entry.filename, source.read(entry))
+            for member, data in missing.items():
+                bundle.writestr(member, data)
+        if complete.tell() > MAX_PACK_BYTES:
+            raise ValueError("Reconstructed pack exceeds WaveRR's transfer limit.")
+        return complete.getvalue()
+
+
 def sync_account(
     client: httpx.Client,
     *,
@@ -41,13 +148,24 @@ def sync_account(
     export_token: str | None,
     research_token: str,
     etag: str | None,
+    scoped: bool = False,
+    state: sqlite3.Connection | None = None,
 ) -> dict:
     headers = {"Authorization": f"Bearer {export_token}"} if export_token else {}
     if etag:
         headers["If-None-Match"] = etag
+    delta = scoped and state is not None
+    options = {}
+    if delta:
+        known = state.execute(
+            "SELECT ref FROM sync_media WHERE account_id=? ORDER BY touched DESC LIMIT 512",
+            (str(account),),
+        )
+        options["json"] = {"known_media": [row[0] for row in known]}
     with client.stream(
-        "GET", f"{journalme}/exports/waverr-research.zip",
-        params={"account_id": str(account), "sync": "true"}, headers=headers,
+        "POST" if delta else "GET",
+        f"{journalme}/{'research-sync/pack' if scoped else 'exports/waverr-research.zip'}",
+        params={"account_id": str(account), "sync": "true"}, headers=headers, **options,
     ) as response:
         if response.status_code == 304 and etag:
             return {"etag": etag, "status": "UNCHANGED"}
@@ -74,7 +192,7 @@ def sync_account(
         f"{waverr}/research/journalme/import",
         params={"filename": f"journalme-sync-{account}.zip", "sync": "true"},
         headers={"Authorization": f"Bearer {research_token}", "Content-Type": "application/zip"},
-        content=payload.getvalue(),
+        content=complete_media(payload, manifest, state, account) if delta else payload.getvalue(),
     )
     response.raise_for_status()
     result = response.json()
@@ -97,8 +215,29 @@ def run_cycle(args: argparse.Namespace, client: httpx.Client, state: sqlite3.Con
     if health.json().get("product") != "WaveRR":
         raise ValueError("The local research endpoint is not WaveRR.")
 
+    credential_file = getattr(args, "credential_file", None)
+    token = os.getenv("JOURNALME_SYNC_ACCESS_TOKEN")
+    accounts = args.account
+    if credential_file is not None:
+        token = load_credential(credential_file, args.journalme)
+        lease = client.post(
+            f"{args.journalme}/research-sync/lease", headers={"Authorization": f"Bearer {token}"},
+        )
+        lease.raise_for_status()
+        grant = lease.json()
+        args.lease_until = grant.get("expires_at")
+        args.rotate_by = grant.get("rotate_by")
+        authorized = {UUID(value) for value in grant["account_ids"]}
+        accounts = args.account or sorted(authorized)
+        if not accounts or not set(accounts) <= authorized:
+            raise ValueError("The requested accounts are outside the owner's active authorization.")
+        state.execute(
+            "CREATE TABLE IF NOT EXISTS sync_media(account_id TEXT,ref TEXT, content BLOB,"
+            "digest TEXT,touched INTEGER,PRIMARY KEY(account_id,ref))"
+        )
+
     all_succeeded = True
-    for account in args.account:
+    for account in accounts:
         key = (args.journalme, args.waverr, str(account))
         # Serialize workers sharing one checkpoint. Failure leaves the previous
         # acknowledged revision available for retry.
@@ -112,7 +251,7 @@ def run_cycle(args: argparse.Namespace, client: httpx.Client, state: sqlite3.Con
             try:
                 result = sync_account(
                     client, journalme=args.journalme, waverr=args.waverr, account=account,
-                    export_token=os.getenv("JOURNALME_SYNC_ACCESS_TOKEN"),
+                    export_token=token, scoped=credential_file is not None, state=state,
                     research_token=args.research_token, etag=previous.get("etag"),
                 )
             except (httpx.HTTPError, ValueError, KeyError, zipfile.BadZipFile) as exc:
@@ -121,8 +260,10 @@ def run_cycle(args: argparse.Namespace, client: httpx.Client, state: sqlite3.Con
                 print(f"{account}: {error}", flush=True)
                 result = {**previous, "last_error": error}
             else:
-                result = {**previous, **result, "last_error": None,
-                          "last_success_utc": datetime.now(timezone.utc).isoformat()}
+                checked_at = datetime.now(timezone.utc).isoformat()
+                result = {**previous, **result, "last_error": None, "last_success_utc": checked_at}
+                if result["status"] != "UNCHANGED":
+                    result["last_acknowledged_pack_utc"] = checked_at
                 print(f"{account}: {result['status']}", flush=True)
             state.execute(
                 "INSERT INTO checkpoints VALUES(?,?,?,?) ON CONFLICT DO UPDATE SET result=excluded.result",
@@ -139,24 +280,48 @@ def main() -> int:
     parser.add_argument("--state", type=Path, required=True)
     parser.add_argument("--watch", action="store_true")
     parser.add_argument("--status", action="store_true")
+    parser.add_argument("--credential-file", type=Path)
+    parser.add_argument("--store-credential", action="store_true")
     args = parser.parse_args()
     if args.status:
         if not args.state.is_file():
             parser.error("No checkpoint has been written.")
         with closing(sqlite3.connect(args.state.resolve().as_uri() + "?mode=ro", uri=True)) as state:
+            if state.execute("SELECT 1 FROM sqlite_master WHERE name='runner_status'").fetchone():
+                for (result,) in state.execute("SELECT result FROM runner_status ORDER BY journalme,waverr"):
+                    print(json.dumps({"runner": json.loads(result)}))
             for account, result in state.execute("SELECT account_id, result FROM checkpoints ORDER BY account_id"):
                 print(json.dumps({"account_id": account, **json.loads(result)}))
         return 0
-    args.research_token = os.getenv("WAVERR_JOURNALME_RESEARCH_TOKEN")
-    args.account = list(dict.fromkeys(args.account))
-    if not 1 <= len(args.account) <= 32 or not args.research_token:
-        parser.error("Select 1–32 accounts and set WAVERR_JOURNALME_RESEARCH_TOKEN.")
     try:
         args.journalme = endpoint(args.journalme, local=False)
         args.waverr = endpoint(args.waverr, local=True)
     except ValueError as exc:
         parser.error(str(exc))
-    if urlsplit(args.journalme).hostname not in LOOPBACK and not os.getenv("JOURNALME_SYNC_ACCESS_TOKEN"):
+    if args.store_credential:
+        if not args.credential_file:
+            parser.error("Specify --credential-file to store the owner-approved credential.")
+        secret = getpass.getpass("WaveRR research credential: ").strip()
+        try:
+            if not secret.startswith("jmresearch."):
+                raise ValueError("A JournalMe research credential is required.")
+            with httpx.Client(timeout=30, trust_env=False, follow_redirects=False) as client:
+                response = client.post(
+                    f"{args.journalme}/research-sync/lease",
+                    headers={"Authorization": f"Bearer {secret}"},
+                )
+                response.raise_for_status()
+            save_credential(args.credential_file, args.journalme, secret)
+        except (httpx.HTTPError, OSError, ValueError):
+            parser.error("The credential could not be verified or stored.")
+        print("Credential verified and protected for this Windows user.")
+        return 0
+    args.research_token = os.getenv("WAVERR_JOURNALME_RESEARCH_TOKEN")
+    args.account = list(dict.fromkeys(args.account))
+    if len(args.account) > 32 or (not args.account and not args.credential_file) or not args.research_token:
+        parser.error("Select accounts or provide a scoped credential, and set WAVERR_JOURNALME_RESEARCH_TOKEN.")
+    if (urlsplit(args.journalme).hostname not in LOOPBACK
+            and not args.credential_file and not os.getenv("JOURNALME_SYNC_ACCESS_TOKEN")):
         parser.error("Hosted JournalMe requires a current JOURNALME_SYNC_ACCESS_TOKEN.")
 
     with closing(sqlite3.connect(args.state, timeout=5)) as state, httpx.Client(
@@ -166,13 +331,32 @@ def main() -> int:
             "CREATE TABLE IF NOT EXISTS checkpoints (journalme TEXT, waverr TEXT, account_id TEXT, "
             "result TEXT NOT NULL, PRIMARY KEY (journalme, waverr, account_id))"
         )
+        state.execute(
+            "CREATE TABLE IF NOT EXISTS runner_status (journalme TEXT,waverr TEXT,result TEXT NOT NULL,"
+            "PRIMARY KEY(journalme,waverr))"
+        )
         delay = 30
         while True:
+            error = None
             try:
                 success = run_cycle(args, client, state)
-            except (httpx.HTTPError, ValueError, sqlite3.OperationalError) as exc:
-                print(f"Synchronization unavailable ({type(exc).__name__}).", flush=True)
+            except (httpx.HTTPError, OSError, ValueError, sqlite3.OperationalError) as exc:
+                error = f"HTTP {exc.response.status_code}" if isinstance(exc, httpx.HTTPStatusError) else type(exc).__name__
+                print(f"Synchronization unavailable ({error}).", flush=True)
                 success = False
+            try:
+                with state:
+                    state.execute(
+                        "INSERT OR REPLACE INTO runner_status VALUES(?,?,?)",
+                        (args.journalme, args.waverr, json.dumps({
+                            "last_attempt_utc": datetime.now(timezone.utc).isoformat(),
+                            "last_error": error or (None if success else "See account checkpoints."),
+                            "lease_expires_at": getattr(args, "lease_until", None),
+                            "rotate_by": getattr(args, "rotate_by", None),
+                        })),
+                    )
+            except sqlite3.OperationalError:
+                print("Synchronization status could not be saved.", flush=True)
             if not args.watch:
                 return 0 if success else 1
             time.sleep(300 if success else delay)

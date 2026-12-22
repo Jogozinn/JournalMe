@@ -15,13 +15,16 @@ from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response, status
 from fastapi.responses import StreamingResponse
+from fastapi.security import HTTPAuthorizationCredentials
+from pydantic import BaseModel, Field, PrivateAttr
 from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session, selectinload
 
-from app.auth import get_current_user
+from app.auth import bearer, get_current_user
 from app.config import get_settings
 from app.database import get_db
 from app.domain import TradeSide
+from app.services import research_sync_auth
 from app.models import (
     AccountGroup,
     AccountGroupMember,
@@ -2045,6 +2048,83 @@ class _BoundedResearchArchive(io.BytesIO):
         return super().write(data)
 
 
+class ResearchSyncSelection(BaseModel):
+    account_ids: list[UUID] = Field(min_length=1, max_length=32)
+
+
+class ResearchPackPull(BaseModel):
+    known_media: list[Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]] = Field(
+        default_factory=list, max_length=512
+    )
+    _authorized_accounts: set[str] = PrivateAttr(default_factory=set)
+
+
+ResearchBearer = Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)]
+
+
+@router.get("/research-sync/authorization")
+def research_sync_authorization(db: Db, user: CurrentUser) -> dict[str, Any]:
+    grant = research_sync_auth.owner_grant(db, user)
+    return dict(grant.metadata_json) if grant and grant.status == "authorized" else {"account_ids": []}
+
+
+@router.post("/research-sync/authorization")
+def authorize_research_sync(payload: ResearchSyncSelection, db: Db, user: CurrentUser) -> Response:
+    grant, token = research_sync_auth.issue(db, user, payload.account_ids)
+    return Response(
+        json.dumps({**grant.metadata_json, "credential": token}),
+        media_type="application/json",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@router.delete("/research-sync/authorization", status_code=204)
+def revoke_research_sync(db: Db, user: CurrentUser) -> Response:
+    grant = research_sync_auth.owner_grant(db, user)
+    if grant is not None:
+        grant.bridge_token_hash = None
+        grant.status = "revoked"
+        db.commit()
+    return Response(status_code=204)
+
+
+@router.post("/research-sync/lease")
+def renew_research_sync(db: Db, credentials: ResearchBearer) -> Response:
+    grant = research_sync_auth.authenticate(db, credentials.credentials if credentials else None, renew=True)
+    owned = db.scalars(select(TradingAccount.id).where(
+        TradingAccount.user_id == grant.user_id,
+        TradingAccount.id.in_([UUID(value) for value in grant.metadata_json["account_ids"]]),
+    )).all()
+    return Response(
+        json.dumps({**grant.metadata_json, "account_ids": sorted(map(str, owned))}),
+        media_type="application/json",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@router.get("/research-sync/pack")
+@router.post("/research-sync/pack")
+def read_research_sync_pack(
+    account_id: UUID,
+    db: Db,
+    credentials: ResearchBearer,
+    if_none_match: Annotated[str | None, Header()] = None,
+    payload: ResearchPackPull | None = None,
+) -> Response:
+    grant = research_sync_auth.authenticate(db, credentials.credentials if credentials else None)
+    if str(account_id) not in grant.metadata_json["account_ids"]:
+        raise HTTPException(404, "Account was not found.")
+    owner = db.get(User, grant.user_id)
+    if owner is None:
+        raise HTTPException(401, "Research sync authorization is unavailable.")
+    pull = payload or ResearchPackPull()
+    pull._authorized_accounts = set(grant.metadata_json["account_ids"])
+    return export_waverr_research_pack(
+        account_id, db, owner, sync=True, if_none_match=if_none_match,
+        media_request=pull,
+    )
+
+
 @router.get("/exports/waverr-research.zip")
 def export_waverr_research_pack(
     account_id: UUID,
@@ -2052,6 +2132,7 @@ def export_waverr_research_pack(
     user: CurrentUser,
     sync: bool = False,
     if_none_match: Annotated[str | None, Header()] = None,
+    media_request: ResearchPackPull | None = None,
 ) -> Response:
     """Export time-aligned Companion episodes for WaveRR research.
 
@@ -2217,12 +2298,13 @@ def export_waverr_research_pack(
             .order_by(RuleViolation.created_at.asc())
         ).all()
     ) if all_trade_ids else []
-    tags_catalog = list(
-        db.scalars(select(Tag).where(Tag.user_id == user.id).order_by(Tag.name.asc())).all()
-    )
-    playbooks = list(
-        db.scalars(select(Playbook).where(Playbook.user_id == user.id).order_by(Playbook.name.asc())).all()
-    )
+    tag_query = select(Tag).where(Tag.user_id == user.id).order_by(Tag.name.asc())
+    playbook_query = select(Playbook).where(Playbook.user_id == user.id).order_by(Playbook.name.asc())
+    if media_request is not None:
+        tag_query = tag_query.where(Tag.id.in_({tag.id for trade in all_trades for tag in trade.tags}))
+        playbook_query = playbook_query.where(Playbook.id.in_({item.playbook_id for item in trade_playbooks}))
+    tags_catalog = list(db.scalars(tag_query))
+    playbooks = list(db.scalars(playbook_query))
     trade_attachments = list(
         db.scalars(select(Attachment).where(Attachment.trade_id.in_(all_trade_ids))).all()
     ) if all_trade_ids else []
@@ -2233,6 +2315,11 @@ def export_waverr_research_pack(
     account_attachments = list(attachment_by_id.values())
     balance_resolution = resolve_account_balance(db, account)
     promotions = [promotion_dict(item) for item in links_for(db, account.id)]
+    if media_request is not None:
+        promotions = [
+            item for item in promotions
+            if {item["predecessor_id"], item["successor_id"]} <= media_request._authorized_accounts
+        ]
     account_state = {**_model_dict(account), **lifecycle_metadata(account)}
     moments_by_episode: dict[UUID, list[CaptureEvent]] = defaultdict(list)
     if episodes:
@@ -2250,6 +2337,18 @@ def export_waverr_research_pack(
 
     sync_headers: dict[str, str] = {}
     missing_media = False
+    media_refs: dict[str, str] = {}
+    known_media = set(media_request.known_media) if sync and media_request else set()
+
+    def write_media(bundle: zipfile.ZipFile, member: str, key: str) -> None:
+        if not sync or media_request is None:
+            bundle.writestr(member, storage.get(key))
+            return
+        media_id = hashlib.sha256(f"{account.id}:{key}".encode()).hexdigest()
+        if media_id not in known_media:
+            bundle.writestr(member, storage.get(key))
+        media_refs[member] = media_id
+
     if sync:
         # Storage references are immutable. Hash source metadata first so a
         # steady-state poll needs neither ZIP compression nor object-store reads.
@@ -2263,7 +2362,8 @@ def export_waverr_research_pack(
         )
         revision = hashlib.sha256()
         revision.update(json.dumps(
-            ["waverr-pack-v3-sync-1", account_state, promotions,
+            ["waverr-pack-v3-sync-2" if media_request is not None else "waverr-pack-v3-sync-1",
+             account_state, promotions,
              sorted((str(trade.id), sorted(str(tag.id) for tag in trade.tags)) for trade in all_trades)],
             sort_keys=True,
         ).encode())
@@ -2297,7 +2397,7 @@ def export_waverr_research_pack(
                     phase = (moment.phase or moment.event_type or "moment").replace("/", "-")
                     screenshot_path = f"{folder}/screenshots/{position:03d}_{phase}_{moment.id}{suffix}"
                     try:
-                        bundle.writestr(screenshot_path, storage.get(moment.screenshot_storage_key))
+                        write_media(bundle, screenshot_path, moment.screenshot_storage_key)
                         payload["screenshot_path"] = screenshot_path
                     except FileNotFoundError:
                         missing_media = True
@@ -2435,7 +2535,7 @@ def export_waverr_research_pack(
                 suffix = original.suffix.lower() if original.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"} else ".png"
                 screenshot_path = f"{folder}/screenshot{suffix}"
                 try:
-                    bundle.writestr(screenshot_path, storage.get(capture.screenshot_storage_key))
+                    write_media(bundle, screenshot_path, capture.screenshot_storage_key)
                     payload["screenshot_path"] = screenshot_path
                 except FileNotFoundError:
                     missing_media = True
@@ -2520,7 +2620,7 @@ def export_waverr_research_pack(
             attachment_path = f"dataset/attachments/{item.id}-{safe_name}"
             payload["export_path"] = None
             try:
-                bundle.writestr(attachment_path, storage.get(item.storage_key))
+                write_media(bundle, attachment_path, item.storage_key)
                 payload["export_path"] = attachment_path
             except FileNotFoundError:
                 missing_media = True
@@ -2592,6 +2692,9 @@ def export_waverr_research_pack(
             "legacy_captures": legacy_index,
             "legacy_capture_count": len(legacy_index),
         }
+        if sync and media_request is not None:
+            manifest["transport_media_refs"] = media_refs
+            manifest["account_snapshot_scope"] = "complete_account_v1"
         bundle.writestr("manifest.json", json.dumps(manifest, indent=2))
         bundle.writestr(
             "README.txt",
