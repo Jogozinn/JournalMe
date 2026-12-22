@@ -42,6 +42,7 @@ export type Account = {
     broker_snapshot_as_of?: string | null;
     broker_snapshot_source_account?: string | null;
     broker_snapshot_fresh?: boolean;
+    reconciliation_warning?: string | null;
   };
 };
 

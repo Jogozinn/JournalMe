@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useCallback, useEffect, useMemo, useState } from "react";
 
 import { useAccount } from "@/components/account-provider";
@@ -22,8 +23,11 @@ type Insight = {
   evidence_score: number;
   explanation: string;
   difference_in_expectancy: string;
-  condition: Metrics & { label: string };
-  comparison: Metrics & { label: string };
+  eligible_trades?: number;
+  excluded_trades?: number;
+  account_count?: number;
+  condition: Metrics & { label: string; trade_ids?: string[] };
+  comparison: Metrics & { label: string; trade_ids?: string[] };
 };
 
 type IntelligenceOverview = {
@@ -43,6 +47,8 @@ type IntelligenceOverview = {
     provider: string;
     account_type: string;
     lifecycle_status: string;
+    stage?: string;
+    outcome?: string;
     active: boolean;
     include_in_learning: boolean;
     metrics: Metrics;
@@ -78,7 +84,7 @@ const evidenceLabel: Record<Insight["evidence"], string> = {
   insufficient: "Insufficient data",
   early_signal: "Early signal",
   repeated_pattern: "Repeated pattern",
-  strong_evidence: "Strong evidence",
+  strong_evidence: "Consistent in this sample",
 };
 
 function metricValue(value: string | null, kind: "money" | "percent" = "money") {
@@ -196,7 +202,7 @@ export default function IntelligencePage() {
               <input type="checkbox" checked={selected.includes(item.id)} onChange={() => toggle(item.id)} />
               <span>
                 <strong>{item.name}</strong>
-                <small>{item.provider} · {item.lifecycle_status} · {item.active ? "active" : "archived"}</small>
+                <small>{item.provider} · {item.stage ?? item.account_type} · {item.outcome ?? item.lifecycle_status} · {item.active ? "active" : "archived"}</small>
               </span>
               {item.id === currentAccount?.id && <em>Current</em>}
             </label>
@@ -260,7 +266,7 @@ export default function IntelligencePage() {
                   <article className="card intelligence-finding" key={insight.key}>
                     <header>
                       <span className={`evidence-badge ${insight.evidence}`}>{evidenceLabel[insight.evidence]}</span>
-                      <small>{insight.evidence_score}/100 evidence</small>
+                      {insight.account_count !== undefined && <small>{insight.account_count} accounts</small>}
                     </header>
                     <h3>{insight.title}</h3>
                     <p>{insight.explanation}</p>
@@ -269,6 +275,22 @@ export default function IntelligencePage() {
                       <div><span>{insight.comparison.label}</span><strong>{metricValue(insight.comparison.expectancy)}</strong><small>{insight.comparison.trades} trades · {metricValue(insight.comparison.win_rate, "percent")} wins</small></div>
                     </div>
                     <footer>Expectancy difference <Pnl value={insight.difference_in_expectancy}>{money(insight.difference_in_expectancy)}</Pnl></footer>
+                    {insight.eligible_trades !== undefined && (
+                      <details>
+                        <summary>Trade evidence · {insight.eligible_trades} eligible · {insight.excluded_trades} excluded</summary>
+                        <p className="muted">Descriptive comparison. Size, instrument, session and market regime may influence the result.</p>
+                        {[insight.condition, insight.comparison].map((group) => (
+                          <div key={group.label}>
+                            <strong>{group.label}</strong>
+                            <ul>
+                              {group.trade_ids?.map((id, index) => (
+                                <li key={id}><Link href={`/trades/${id}`}>Review trade {index + 1}</Link></li>
+                              ))}
+                            </ul>
+                          </div>
+                        ))}
+                      </details>
+                    )}
                   </article>
                 ))}
               </div>
@@ -303,7 +325,7 @@ export default function IntelligencePage() {
             <div className="learning-breakdown-grid">
               {overview.accounts.map((item) => (
                 <article className="card" key={item.id}>
-                  <div><strong>{item.name}</strong><span>{item.provider} · {item.lifecycle_status}</span></div>
+                  <div><strong>{item.name}</strong><span>{item.provider} · {item.stage ?? item.account_type} · {item.outcome ?? item.lifecycle_status}</span></div>
                   <dl>
                     <div><dt>Trades</dt><dd>{item.metrics.trades}</dd></div>
                     <div><dt>Expectancy</dt><dd>{money(item.metrics.expectancy)}</dd></div>

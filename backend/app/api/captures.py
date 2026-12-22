@@ -8,6 +8,7 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Query, Response, UploadFile, status
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.auth import get_current_user
@@ -186,6 +187,12 @@ def _parse_moment_metadata(raw: str) -> dict[str, Any]:
             episode_id = UUID(str(data["episode_id"]))
         except ValueError as exc:
             raise HTTPException(status_code=422, detail="episode_id must be a UUID.") from exc
+    submission_id = None
+    if data.get("submission_id"):
+        try:
+            submission_id = UUID(str(data["submission_id"]))
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="submission_id must be a UUID.") from exc
 
     note = str(data.get("note") or "").strip() or None
     if note and len(note) > 1000:
@@ -196,6 +203,7 @@ def _parse_moment_metadata(raw: str) -> dict[str, Any]:
 
     return {
         "episode_id": episode_id,
+        "submission_id": submission_id,
         "captured_at": _parse_timestamp(data.get("captured_at"), "captured_at", default=utcnow()),
         "event_type": event_type,
         "phase": phase,
@@ -553,6 +561,18 @@ def complete_episode(episode_id: UUID, db: Db, user: CurrentUser) -> dict[str, A
     return _episode_dict(db, episode, include_moments=True)
 
 
+def _submitted_moment(db: Session, user: User, capture_id: UUID) -> dict[str, Any] | None:
+    capture = db.scalar(select(CaptureEvent).where(
+        CaptureEvent.id == capture_id,
+        CaptureEvent.user_id == user.id,
+        CaptureEvent.episode_id.is_not(None),
+    ))
+    if capture is None:
+        return None
+    episode = _owned_episode_or_404(db, user, capture.episode_id)
+    return {**_capture_dict(capture), "episode": _episode_dict(db, episode, include_moments=True)}
+
+
 @router.post("/moments", status_code=status.HTTP_201_CREATED)
 async def create_moment(
     db: Db,
@@ -562,10 +582,17 @@ async def create_moment(
 ) -> dict[str, Any]:
     """Create one optional-screenshot timeline update, automatically starting an episode when needed."""
     data = _parse_moment_metadata(metadata)
+    capture_id = data["submission_id"] or uuid4()
+    if data["submission_id"] is not None:
+        existing = _submitted_moment(db, user, capture_id)
+        if existing is not None:
+            return existing
 
     episode: TradingEpisode | None = None
     if data["episode_id"] is not None:
         episode = _owned_episode_or_404(db, user, data["episode_id"])
+    if episode and episode.account_id and data["account_id"] not in {None, episode.account_id}:
+        raise HTTPException(status_code=409, detail="Start a new episode to record a different account.")
 
     requested_account_id = data["account_id"] or (episode.account_id if episode else None)
     account_id = _resolve_capture_account_id(db, user, requested_account_id)
@@ -606,8 +633,9 @@ async def create_moment(
         if data["captured_at"] < _as_utc(episode.started_at):
             episode.started_at = data["captured_at"]
 
-    capture_id = uuid4()
-    storage_key, original, mime_type = await _store_screenshot(screenshot, capture_id)
+    # Concurrent retries keep separate temporary objects until the capture ID
+    # is claimed by the database. A retry cannot overwrite the original image.
+    storage_key, original, mime_type = await _store_screenshot(screenshot, uuid4())
     capture = CaptureEvent(
         id=capture_id,
         user_id=user.id,
@@ -633,10 +661,19 @@ async def create_moment(
         match_status="unmatched",
     )
     db.add(capture)
-    db.flush()
+    try:
+        db.flush()
+    except IntegrityError:
+        db.rollback()
+        if storage_key:
+            _storage().delete(storage_key)
+        existing = _submitted_moment(db, user, capture_id)
+        if existing is not None:
+            return existing
+        raise HTTPException(status_code=409, detail="Moment submission could not be saved.")
     reconcile_capture(db, capture, user.id)
 
-    if capture.matched_trade_id and episode.matched_trade_id is None:
+    if capture.match_status == "matched" and capture.matched_trade_id and episode.matched_trade_id is None:
         episode.matched_trade_id = capture.matched_trade_id
     episode.updated_at = utcnow()
     if data["phase"] == "exit":

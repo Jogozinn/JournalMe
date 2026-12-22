@@ -34,6 +34,8 @@ namespace NinjaTrader.NinjaScript.AddOns
         private readonly Dictionary<Account, DateTime> lastSnapshotSentUtc = new Dictionary<Account, DateTime>();
         private readonly Dictionary<Account, string> lastSnapshotFingerprint = new Dictionary<Account, string>();
         private Timer heartbeatTimer;
+        private int queueFlushRunning;
+        private readonly Dictionary<string, int> retryFailures = new Dictionary<string, int>();
         private int heartbeatRunning;
         private bool started;
         private BridgeConfig config;
@@ -416,79 +418,88 @@ namespace NinjaTrader.NinjaScript.AddOns
 
         private void FlushQueue()
         {
-            lock (queueLock)
+            if (Interlocked.Exchange(ref queueFlushRunning, 1) != 0)
+                return;
+            try
             {
-                string[] lines = File.Exists(BridgeConfig.QueuePath)
-                    ? File.ReadAllLines(BridgeConfig.QueuePath)
-                    : new string[0];
-                if (lines.Length > 0)
+                string[] lines;
+                lock (queueLock)
+                    lines = File.Exists(BridgeConfig.QueuePath)
+                        ? File.ReadAllLines(BridgeConfig.QueuePath)
+                        : new string[0];
+
+                var acknowledged = new HashSet<string>(StringComparer.Ordinal);
+                int attempted = 0;
+                foreach (string line in lines)
                 {
-                    List<string> remaining = new List<string>();
-                    int sent = 0;
-                    for (int index = 0; index < lines.Length; index++)
+                    if (attempted >= 25)
+                        break;
+                    if (string.IsNullOrWhiteSpace(line) || acknowledged.Contains(line))
+                        continue;
+
+                    string sourceKey;
+                    string json;
+                    try
                     {
-                        string line = lines[index];
-                        if (string.IsNullOrWhiteSpace(line))
+                        string[] parts = line.Trim().Split(new char[] { '.' }, 2);
+                        if (parts.Length != 2)
                             continue;
-                        string json;
-                        string sourceKey;
-                        try
-                        {
-                            string[] parts = line.Trim().Split(new char[] { '.' }, 2);
-                            sourceKey = Encoding.UTF8.GetString(Convert.FromBase64String(parts[0]));
-                            json = Encoding.UTF8.GetString(Convert.FromBase64String(parts[1]));
-                        }
-                        catch
-                        {
-                            remaining.Add(line);
-                            continue;
-                        }
-                        if (!sourceKey.StartsWith(config.InstallationId + "|", StringComparison.Ordinal))
-                        {
-                            // A queue from another installation must not be reattributed.
-                            remaining.Add(line);
-                            continue;
-                        }
-                        DateTime retryAfter;
-                        if (retryAfterUtc.TryGetValue(sourceKey, out retryAfter) && DateTime.UtcNow < retryAfter)
-                        {
-                            remaining.Add(line);
-                            continue;
-                        }
-                        bool retryable;
-                        string error;
-                        if (PostJson("/broker-bridge/executions", json, out retryable, out error))
-                        {
-                            sent++;
-                            retryAfterUtc.Remove(sourceKey);
-                        }
+                        sourceKey = Encoding.UTF8.GetString(Convert.FromBase64String(parts[0]));
+                        json = Encoding.UTF8.GetString(Convert.FromBase64String(parts[1]));
+                    }
+                    catch (FormatException) { continue; }
+
+                    if (!sourceKey.StartsWith(config.InstallationId + "|", StringComparison.Ordinal))
+                        continue;
+                    DateTime retryAfter;
+                    if (retryAfterUtc.TryGetValue(sourceKey, out retryAfter) && DateTime.UtcNow < retryAfter)
+                        continue;
+
+                    attempted++;
+                    bool retryable;
+                    string error;
+                    if (PostJson("/broker-bridge/executions", json, out retryable, out error))
+                    {
+                        acknowledged.Add(line);
+                        retryAfterUtc.Remove(sourceKey);
+                        retryFailures.Remove(sourceKey);
+                        continue;
+                    }
+
+                    int failures;
+                    retryFailures.TryGetValue(sourceKey, out failures);
+                    failures = Math.Min(failures + 1, 4);
+                    retryFailures[sourceKey] = failures;
+                    DateTime failedAt = DateTime.UtcNow;
+                    retryAfterUtc[sourceKey] = failedAt.AddSeconds(retryable ? 30 * (1 << (failures - 1)) : 60);
+                    lock (queueLock)
+                    {
+                        lastFailureCode = error;
+                        lastFailureUtc = failedAt;
+                    }
+                }
+
+                if (acknowledged.Count > 0)
+                {
+                    // Live callbacks may have appended fills while HTTP was in flight.
+                    lock (queueLock)
+                    {
+                        string[] remaining = File.ReadAllLines(BridgeConfig.QueuePath)
+                            .Where(line => !acknowledged.Contains(line)).ToArray();
+                        if (remaining.Length == 0)
+                            File.Delete(BridgeConfig.QueuePath);
                         else
                         {
-                            remaining.Add(line);
-                            lastFailureCode = error;
-                            lastFailureUtc = DateTime.UtcNow;
-                            retryAfterUtc[sourceKey] = DateTime.UtcNow.AddSeconds(retryable ? 30 : 60);
-                            // A rejected account does not block other authorized accounts.
-                        }
-                        if (index >= 24)
-                        {
-                            remaining.AddRange(lines.Skip(index + 1).Where(value => !string.IsNullOrWhiteSpace(value)));
-                            break;
+                            string temporary = BridgeConfig.QueuePath + ".tmp";
+                            File.WriteAllLines(temporary, remaining);
+                            File.Replace(temporary, BridgeConfig.QueuePath, null);
                         }
                     }
-                    if (remaining.Count == 0)
-                        File.Delete(BridgeConfig.QueuePath);
-                    else
-                    {
-                        string temporary = BridgeConfig.QueuePath + ".tmp";
-                        File.WriteAllLines(temporary, remaining.ToArray());
-                        File.Replace(temporary, BridgeConfig.QueuePath, null);
-                    }
-                    if (sent > 0)
-                        Write("QUEUE_FLUSHED|count=" + sent.ToString(CultureInfo.InvariantCulture));
+                    Write("QUEUE_FLUSHED|count=" + acknowledged.Count.ToString(CultureInfo.InvariantCulture));
                 }
+                TryCompleteReplayBatches();
             }
-            TryCompleteReplayBatches();
+            finally { Interlocked.Exchange(ref queueFlushRunning, 0); }
         }
 
         private void TryCompleteReplayBatches()

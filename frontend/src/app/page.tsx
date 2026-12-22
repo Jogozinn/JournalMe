@@ -28,6 +28,7 @@ type Dashboard = {
     reconciliation_difference: string | null;
     broker_reported_cash_value: string | null;
     broker_reported_net_liquidation: string | null;
+    reconciliation_warning?: string | null;
     broker_snapshot_as_of: string | null;
     broker_snapshot_source_account: string | null;
     broker_snapshot_fresh: boolean;
@@ -279,31 +280,32 @@ export default function HomePage() {
           </section>
           <section className="metric-grid">
             <article className="metric-card card hero-metric">
-              <span>Current balance</span>
+              <span>{data.balance_resolution.resolution_method === "last_observed_broker_cash" || data.balance_resolution.resolution_method === "imported_snapshot_pending_reconciliation" ? "Last observed balance" : "Current balance"}</span>
               <strong className="metric-value">{money(data.balance)}</strong>
               <small>
-                {data.balance_resolution.resolution_method === "imported_snapshot"
+                {["imported_snapshot", "imported_snapshot_pending_reconciliation"].includes(data.balance_resolution.resolution_method)
                   ? `Imported balance · ${data.balance_as_of}`
                   : data.balance_resolution.resolution_method === "stale_snapshot_roll_forward"
                     ? `Snapshot rolled forward · ${data.balance_as_of}`
-                    : data.balance_resolution.resolution_method === "broker_reported_snapshot"
-                      ? `NinjaTrader ${data.balance_resolution.broker_reported_cash_value !== null ? "Cash Value" : "Net Liquidation"} · ${data.balance_resolution.broker_snapshot_as_of ? dateTime(data.balance_resolution.broker_snapshot_as_of) : "timestamp unavailable"}`
+                    : ["broker_reported_snapshot", "last_observed_broker_cash"].includes(data.balance_resolution.resolution_method)
+                      ? `NinjaTrader cash · ${data.balance_resolution.broker_snapshot_as_of ? dateTime(data.balance_resolution.broker_snapshot_as_of) : "timestamp unavailable"}`
                     : "Calculated from the canonical ledger"}
               </small>
               {(data.balance_resolution.broker_reported_cash_value !== null ||
                 data.balance_resolution.broker_reported_net_liquidation !== null) && (
                 <small>
-                  Broker reported {money(
+                  {data.balance_resolution.broker_reported_cash_value !== null ? "Broker cash" : "Broker equity"} {money(
                     data.balance_resolution.broker_reported_cash_value ??
                       data.balance_resolution.broker_reported_net_liquidation
                   )}
                   {data.balance_resolution.broker_snapshot_fresh ? " · fresh" : " · stale"}
+                  {data.balance_resolution.broker_snapshot_as_of ? ` · ${dateTime(data.balance_resolution.broker_snapshot_as_of)}` : ""}
                   {data.balance_resolution.broker_snapshot_source_account
                     ? ` · ${data.balance_resolution.broker_snapshot_source_account}`
                     : ""}
                 </small>
               )}
-              {data.balance_resolution.broker_snapshot_fresh &&
+              {data.balance_resolution.resolution_method === "broker_reported_snapshot" &&
                 data.balance_resolution.reconciliation_difference !== null &&
                 Number(data.balance_resolution.reconciliation_difference) !== 0 && (
                   <small className="warning-text">
@@ -313,6 +315,7 @@ export default function HomePage() {
               <small>
                 Journal calculated balance: {money(data.balance_resolution.calculated_balance)}
               </small>
+              {data.balance_resolution.reconciliation_warning && <small className="warning-text">{data.balance_resolution.reconciliation_warning}</small>}
             </article>
             {metricLabels.slice(0, 3).map(([key, label, format]) => {
               const value = data.metrics[key];

@@ -331,6 +331,22 @@ def materialize_closed_trades(
                 ).execution_options(include_excluded_accounting=True)
             )
             if existing is not None:
+                if (
+                    existing.accounting_status == "included"
+                    and existing.reconciliation_status == "live_fees_pending"
+                    and existing.fees is None
+                    and trip.fees is not None
+                    and existing.gross_pnl == trip.gross_pnl
+                ):
+                    existing.fees = trip.fees
+                    existing.net_pnl = existing.gross_pnl - trip.fees
+                    existing.reconciliation_status = "live_stream_unverified"
+                    payload = dict(existing.source_payload or {})
+                    payload["warnings"] = [
+                        warning for warning in payload.get("warnings", [])
+                        if not warning.startswith("Commission/fees were unavailable")
+                    ]
+                    existing.source_payload = payload
                 used_event_ids.update(item.event.id for item in trip.slices)
                 continue
             if _trip_overlaps_persisted(trip, existing_broker_trades, connection):

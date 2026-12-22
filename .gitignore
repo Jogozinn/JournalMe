@@ -46,3 +46,7 @@ JournalMe_Companion/backend_patch/
 JournalMe_Companion/backend_integration_contract/
 JournalMe_Companion/dev_capture_server/
 JournalMe_Companion/*.ps1
+/.pytest-waverr-tmp/
+/_patch_backups/
+/pytest_scratch/
+/frontend/.next-*-validation/

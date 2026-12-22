@@ -164,6 +164,16 @@ def test_live_execution_round_trip_materializes_trade_and_deduplicates() -> None
     assert duplicate.status_code == 201, duplicate.text
     assert duplicate.json()["duplicate"] is True
     assert len(db.scalars(select(Trade).where(Trade.account_id == account.id)).all()) == 1
+    for execution in (entry, exit_payload, exit_payload):
+        enriched = client.post(
+            "/api/v1/broker-bridge/executions", json={**execution, "commission": "0.75"}, headers=headers,
+        )
+        assert enriched.status_code == 201, enriched.text
+        assert enriched.json()["duplicate"] is True
+    db.refresh(trade)
+    assert trade.fees == Decimal("1.50")
+    assert trade.net_pnl == Decimal("1.50")
+    assert trade.reconciliation_status == "live_stream_unverified"
 
     stored_connection = db.get(BrokerConnection, UUID(connection["id"]))
     assert stored_connection is not None
@@ -176,7 +186,7 @@ def test_live_execution_round_trip_materializes_trade_and_deduplicates() -> None
     assert body["events"][0]["external_execution_id"] == "671242171301_1"
     assert body["events"][0]["root_symbol"] == "MNQ"
     assert body["events"][0]["completed_trade"]["id"] == str(trade.id)
-    assert body["events"][0]["completed_trade"]["fees"] is None
+    assert Decimal(body["events"][0]["completed_trade"]["fees"]) == Decimal("1.50")
 
 
 def test_partial_exit_round_trip_uses_weighted_exit_price() -> None:
@@ -863,6 +873,13 @@ def test_snapshots_stay_with_their_approved_source_account() -> None:
             json={**source, "captured_at": "2026-10-21T12:00:00Z", "cash_value": cash},
             headers=headers,
         ).status_code == expected
+    older = client.post(
+        "/api/v1/broker-bridge/account-snapshot",
+        json={**sources[0], "captured_at": "2026-10-21T11:59:00Z", "cash_value": "49000"},
+        headers=headers,
+    )
+    assert older.status_code == 200, older.text
+    assert older.json()["snapshot_updated"] is False
     db.expire_all()
     first_source = db.get(BrokerConnection, UUID(children["LFE-A"]["id"]))
     second_source = db.get(BrokerConnection, UUID(children["LFE-B"]["id"]))

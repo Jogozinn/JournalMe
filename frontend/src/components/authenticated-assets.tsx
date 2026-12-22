@@ -1,44 +1,82 @@
 "use client";
 
-import { type MouseEvent, useEffect, useState } from "react";
+import { type MouseEvent, useEffect, useRef, useState } from "react";
 
 import { apiBlob } from "@/lib/api";
 
-export function AuthenticatedImage({
-  path,
-  alt,
-}: {
-  path: string;
-  alt: string;
-}) {
+type ImageProps = { path: string; alt: string; retry?: boolean };
+
+export function AuthenticatedImage(props: ImageProps) {
+  return <ImageRequest key={props.path} {...props} />;
+}
+
+function ImageRequest({ path, alt, retry = true }: ImageProps) {
+  const placeholder = useRef<HTMLDivElement>(null);
+  const [visible, setVisible] = useState(false);
+  const [attempt, setAttempt] = useState(0);
   const [source, setSource] = useState<string>();
   const [failed, setFailed] = useState(false);
 
   useEffect(() => {
-    let active = true;
+    const node = placeholder.current;
+    if (!node || typeof IntersectionObserver === "undefined") {
+      setVisible(true);
+      return;
+    }
+    const observer = new IntersectionObserver(([entry]) => {
+      if (!entry?.isIntersecting) return;
+      setVisible(true);
+      observer.disconnect();
+    }, { rootMargin: "200px" });
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, []);
+
+  useEffect(() => {
+    if (!visible) return;
+    const request = new AbortController();
     let objectUrl: string | undefined;
-    setSource(undefined);
-    setFailed(false);
-    void apiBlob(path)
+    const timeout = window.setTimeout(() => {
+      request.abort();
+      setFailed(true);
+    }, 15_000);
+    void apiBlob(path, request.signal)
       .then((blob) => {
-        if (!active) return;
+        if (request.signal.aborted) return;
+        if (!blob.type.startsWith("image/") || blob.size === 0) {
+          setFailed(true);
+          return;
+        }
         objectUrl = URL.createObjectURL(blob);
         setSource(objectUrl);
       })
       .catch(() => {
-        if (active) setFailed(true);
-      });
+        if (!request.signal.aborted) setFailed(true);
+      })
+      .finally(() => window.clearTimeout(timeout));
     return () => {
-      active = false;
+      window.clearTimeout(timeout);
+      request.abort();
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, [path]);
+  }, [path, visible, attempt]);
 
-  if (failed) return <div className="screenshot-loading muted">Image unavailable</div>;
-  if (!source) return <div className="screenshot-loading muted">Loading image…</div>;
+  if (failed) {
+    return (
+      <div className="screenshot-loading muted">
+        <span>Image unavailable</span>
+        {retry && <button type="button" className="button quiet" onClick={() => {
+          setSource(undefined);
+          setFailed(false);
+          setAttempt((current) => current + 1);
+        }}>Retry image</button>}
+      </div>
+    );
+  }
+  if (!source) return <div ref={placeholder} className="screenshot-loading muted">{visible ? "Loading image…" : null}</div>;
   // Blob URLs are created from bytes returned by the authenticated FastAPI API.
   // eslint-disable-next-line @next/next/no-img-element
-  return <img src={source} alt={alt} />;
+  return <img src={source} alt={alt} decoding="async" onError={() => setFailed(true)} />;
 }
 
 export function AuthenticatedDownloadLink({

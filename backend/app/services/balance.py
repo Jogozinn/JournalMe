@@ -79,6 +79,7 @@ class BalanceResolution:
     broker_snapshot_as_of: datetime | None
     broker_snapshot_source_account: str | None
     broker_snapshot_fresh: bool
+    reconciliation_warning: str | None
 
     def as_dict(self) -> dict[str, Any]:
         values = asdict(self)
@@ -211,7 +212,7 @@ def resolve_account_balances(
     )
     broker_snapshots = _latest_broker_snapshots(db, account_ids)
     trade_dates = fill_trade_date_map(
-        db, [item.id for values in trades.values() for item in values]
+        db, [item.id for values in trades.values() for item in values], closing=True
     )
     return {
         account.id: _calculate_balance(
@@ -251,7 +252,7 @@ def _calculate_balance(
         return fallback_trading_date_for_timestamp(value, account.timezone)
 
     def trade_date(item: Trade) -> date:
-        return trade_dates.get(item.id) or trading_date(item.entry_timestamp)
+        return trade_dates.get(item.id) or trading_date(item.exit_timestamp)
     opening_funding_id = _opening_funding_id(account, cash)
     trade_net = sum((item.net_pnl for item in trades), ZERO)
     adjustment_net = sum((item.amount for item in adjustments), ZERO)
@@ -317,12 +318,25 @@ def _calculate_balance(
         and latest_activity_date
         and imported_as_of < latest_activity_date
     )
+    incomplete_trades = [
+        item for item in trades
+        if item.reconciliation_status in {"live_fees_pending", "needs_reconciliation"}
+    ]
+    warning = (
+        "Some included trades have unverified fees or execution boundaries."
+        if incomplete_trades else None
+    )
 
     if latest_snapshot and not stale:
         resolved = imported
         method = "imported_snapshot"
     elif latest_snapshot:
         cutoff = latest_snapshot.trade_date
+        unsafe_roll_forward = any(trade_date(item) > cutoff for item in incomplete_trades)
+        crosses_snapshot = any(
+            trading_date(item.entry_timestamp) <= cutoff < trade_date(item)
+            for item in trades
+        )
         later_trades = sum(
             (
                 item.net_pnl
@@ -361,10 +375,14 @@ def _calculate_balance(
             ),
             ZERO,
         )
-        resolved = (
-            imported + later_trades + later_adjustments + later_cash - later_payouts
-        )
-        method = "stale_snapshot_roll_forward"
+        if unsafe_roll_forward or crosses_snapshot:
+            resolved = imported
+            method = "imported_snapshot_pending_reconciliation"
+            if crosses_snapshot:
+                warning = "A position spans the report cutoff. Its booked cash and fees need reconciliation."
+        else:
+            resolved = imported + later_trades + later_adjustments + later_cash - later_payouts
+            method = "stale_snapshot_roll_forward"
     elif latest_activity is not None:
         resolved = calculated
         method = "calculated_from_ledger"
@@ -378,17 +396,17 @@ def _calculate_balance(
         else None
     )
     broker_fresh = bool(broker_snapshot and broker_snapshot["fresh"])
-    broker_value = None
-    if broker_fresh:
-        broker_value = (
-            broker_snapshot["cash_value"]
-            if broker_snapshot["cash_value"] is not None
-            else broker_snapshot["net_liquidation"]
-        )
-        if broker_value is not None:
-            resolved = broker_value
+    if not latest_snapshot and incomplete_trades and broker_snapshot and broker_snapshot["cash_value"] is not None:
+        resolved = broker_snapshot["cash_value"]
+        method = "last_observed_broker_cash"
+    if broker_snapshot and broker_fresh:
+        broker_cash = broker_snapshot["cash_value"]
+        if broker_cash is not None and (
+            latest_activity is None or broker_snapshot["captured_at"] >= latest_activity
+        ):
+            resolved = broker_cash
             method = "broker_reported_snapshot"
-            difference = broker_value - calculated if calculated is not None else None
+            difference = broker_cash - calculated if calculated is not None else None
     return BalanceResolution(
         starting_balance=account.starting_balance,
         imported_balance=imported,
@@ -414,6 +432,7 @@ def _calculate_balance(
             broker_snapshot["source_account_name"] if broker_snapshot else None
         ),
         broker_snapshot_fresh=broker_fresh,
+        reconciliation_warning=warning,
     )
 
 

@@ -28,6 +28,8 @@ let chosenPhase = null;
 let customTags = { setup: [], execution: [], emotion: [] };
 let lastSavedRoute = null;
 let connection = null;
+let savingMoment = false;
+let pendingSubmission = null;
 const selected = {
   setup: new Set(),
   execution: new Set(),
@@ -386,11 +388,22 @@ function hasMomentContent(metadata) {
 }
 
 async function saveMoment() {
+  if (savingMoment) return;
+  savingMoment = true;
   try {
     setStatus("Saving...");
     $("saveBtn").disabled = true;
     $("openSavedBtn").hidden = true;
-    const metadata = momentMetadata();
+    const draft = momentMetadata();
+    const { captured_at, recorded_live, ...content } = draft;
+    const draftKey = JSON.stringify([content, pendingCapture?.capturedAt]);
+    if (pendingSubmission?.draftKey !== draftKey) {
+      pendingSubmission = {
+        draftKey,
+        metadata: { ...content, captured_at, recorded_live, submission_id: crypto.randomUUID() },
+      };
+    }
+    const metadata = pendingSubmission.metadata;
     if (!hasMomentContent(metadata)) throw new Error("Add a thought, screenshot, or optional context before saving.");
     const form = new FormData();
     form.append("metadata", JSON.stringify(metadata));
@@ -408,15 +421,18 @@ async function saveMoment() {
     lastSavedRoute = "/companion";
     $("openSavedBtn").hidden = false;
 
-    if (pendingCapture) await chrome.storage.local.remove("pendingCapture");
+    const clearPendingCapture = Boolean(pendingCapture);
     pendingCapture = null;
+    pendingSubmission = null;
     clearMomentForm();
     renderPending();
     renderActiveEpisode();
+    if (clearPendingCapture) await chrome.storage.local.remove("pendingCapture");
     await loadEpisodes();
   } catch (error) {
     setStatus(error?.message || String(error), "error");
   } finally {
+    savingMoment = false;
     $("saveBtn").disabled = false;
   }
 }

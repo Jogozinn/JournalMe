@@ -26,6 +26,8 @@ def bridge_health(*, status: str, last_seen_at, last_sync_at, metadata: dict[str
     discovery_age = (now - seen).total_seconds() if seen else None
     discovery_state = "UNKNOWN" if discovery_age is None or discovery_age < -5 else "RECENT" if discovery_age <= LOCAL_SERVICES["bridgeFreshnessSeconds"] else "NOT_RECENT"
     source = source_metadata if source_metadata is not None else metadata
+    active_batch = source.get("active_execution_batch") or {}
+    completed_batch = source.get("last_completed_execution_batch") or {}
     return {"state": state, "heartbeat_age_seconds": age, "heartbeat_state": heartbeat_state,
             "heartbeat_scope": "INSTALLATION" if source_metadata is not None else "CONNECTION",
             "last_heartbeat_at": heartbeat_seen.isoformat() if heartbeat_seen else None,
@@ -34,5 +36,10 @@ def bridge_health(*, status: str, last_seen_at, last_sync_at, metadata: dict[str
             "pending_uploads": pending, "legacy_pending_uploads": legacy,
             "failure_state": failure_state, "failure_scope": "INSTALLATION" if source_metadata is not None else "CONNECTION",
             "last_failure_code": failure, "last_failure_at": failed.isoformat() if failed else None,
-            "active_replay_batch": bool(source.get("active_execution_batch")),
+            "active_replay_batch": bool(active_batch),
+            "known_missing_replay_executions": active_batch.get("missing_count"),
+            "last_completed_replay_at": completed_batch.get("completed_at"),
+            "last_replay_first_execution_at": completed_batch.get("first_execution_at"),
+            "last_replay_last_execution_at": completed_batch.get("last_execution_at"),
+            "last_balance_observation_at": (source.get("account_snapshot") or {}).get("captured_at"),
             "execution_completeness": "UNKNOWN_WITHOUT_BROKER_HISTORY"}

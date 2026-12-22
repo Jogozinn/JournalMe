@@ -4,25 +4,20 @@ import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-from pathlib import Path
 from uuid import UUID
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.config import get_settings
-from app.models import Attachment, CaptureEvent, Trade, TradingAccount, utcnow
-from app.storage import get_storage_provider
+from app.models import CaptureEvent, Trade, TradingAccount, utcnow
+from app.services.instrument_identity import canonical_contract_key, root_symbol
 
-MATCH_METHOD = "symbol_time_v1"
+MATCH_METHOD = "symbol_time_v2"
 AUTO_MATCH_THRESHOLD = 0.82
 SUGGEST_THRESHOLD = 0.65
 MIN_AUTO_MARGIN = 0.12
 ENTRY_EXIT_WINDOW_SECONDS = 600
 UPDATE_WINDOW_SECONDS = 300
-
-_FUTURES_MONTH_CODES = "FGHJKMNQUVXZ"
-
 
 @dataclass(frozen=True)
 class MatchCandidate:
@@ -66,10 +61,13 @@ def normalize_symbol(value: str | None) -> str | None:
     if not value:
         return None
     symbol = value.strip().upper().split(":")[-1]
-    symbol = re.sub(r"[^A-Z0-9!]", "", symbol)
     symbol = re.sub(r"\d+!$", "", symbol)
-    symbol = re.sub(rf"[{_FUTURES_MONTH_CODES}]\d{{1,2}}$", "", symbol)
-    return symbol or None
+    return root_symbol(symbol) or None
+
+
+def _physical_contract(value: str | None, at: datetime) -> str | None:
+    key = canonical_contract_key((value or "").split(":")[-1], at)
+    return key if ":" in key else None
 
 
 def _time_score(capture: CaptureEvent, trade: Trade) -> tuple[float, float] | None:
@@ -77,7 +75,15 @@ def _time_score(capture: CaptureEvent, trade: Trade) -> tuple[float, float] | No
     entry = _as_utc(trade.entry_timestamp)
     exit_ = _as_utc(trade.exit_timestamp)
 
-    if capture.event_type == "entry":
+    if capture.phase in {"pre_entry", "confirmation"}:
+        if captured > entry:
+            return None
+        delta = (entry - captured).total_seconds()
+    elif capture.phase == "post_trade":
+        if captured < exit_:
+            return None
+        delta = (captured - exit_).total_seconds()
+    elif capture.event_type == "entry":
         delta = abs((captured - entry).total_seconds())
     elif capture.event_type == "exit":
         delta = abs((captured - exit_).total_seconds())
@@ -112,7 +118,17 @@ def _time_score(capture: CaptureEvent, trade: Trade) -> tuple[float, float] | No
 
 def _candidate_query(db: Session, capture: CaptureEvent, user_id: UUID) -> list[Trade]:
     captured = _as_utc(capture.captured_at)
-    if capture.event_type == "entry":
+    if capture.phase in {"pre_entry", "confirmation"}:
+        conditions = [
+            Trade.entry_timestamp >= captured,
+            Trade.entry_timestamp <= captured + timedelta(seconds=ENTRY_EXIT_WINDOW_SECONDS),
+        ]
+    elif capture.phase == "post_trade":
+        conditions = [
+            Trade.exit_timestamp >= captured - timedelta(seconds=ENTRY_EXIT_WINDOW_SECONDS),
+            Trade.exit_timestamp <= captured,
+        ]
+    elif capture.event_type == "entry":
         start = captured - timedelta(seconds=ENTRY_EXIT_WINDOW_SECONDS)
         end = captured + timedelta(seconds=ENTRY_EXIT_WINDOW_SECONDS)
         conditions = [Trade.entry_timestamp >= start, Trade.entry_timestamp <= end]
@@ -129,7 +145,7 @@ def _candidate_query(db: Session, capture: CaptureEvent, user_id: UUID) -> list[
     query = (
         select(Trade)
         .join(TradingAccount, TradingAccount.id == Trade.account_id)
-        .where(TradingAccount.user_id == user_id, *conditions)
+        .where(TradingAccount.user_id == user_id, Trade.accounting_status == "included", *conditions)
     )
     if capture.account_id is not None:
         query = query.where(Trade.account_id == capture.account_id)
@@ -141,16 +157,24 @@ def rank_candidates(db: Session, capture: CaptureEvent, user_id: UUID) -> list[M
     if capture.event_type == "wait" or not capture_symbol:
         return []
 
-    raw = _candidate_query(db, capture, user_id)
+    capture_contract = _physical_contract(capture.symbol, capture.captured_at)
     symbol_matches = [
-        trade
-        for trade in raw
-        if normalize_symbol(trade.root_symbol or trade.symbol) == capture_symbol
+        (trade, _physical_contract(trade.symbol, trade.entry_timestamp))
+        for trade in _candidate_query(db, capture, user_id)
+        if normalize_symbol(trade.symbol) == capture_symbol
+        or normalize_symbol(trade.root_symbol) == capture_symbol
     ]
-    unique_accounts = {trade.account_id for trade in symbol_matches}
+    if capture_contract:
+        symbol_matches = [
+            (trade, contract)
+            for trade, contract in symbol_matches
+            if contract == capture_contract
+        ]
+    unique_accounts = {trade.account_id for trade, _ in symbol_matches}
+    contracts = {contract for _, contract in symbol_matches if contract}
 
     candidates: list[MatchCandidate] = []
-    for trade in symbol_matches:
+    for trade, _ in symbol_matches:
         trade_side = trade.side.value if hasattr(trade.side, "value") else str(trade.side)
         if capture.side and capture.side != trade_side:
             continue
@@ -172,6 +196,9 @@ def rank_candidates(db: Session, capture: CaptureEvent, user_id: UUID) -> list[M
             score += 0.03
 
         score += time_points
+        if len(contracts) > 1:
+            # Root/continuous evidence cannot resolve a contract rollover.
+            score = min(score, AUTO_MATCH_THRESHOLD - 0.01)
         candidates.append(
             MatchCandidate(
                 trade=trade,
@@ -182,25 +209,6 @@ def rank_candidates(db: Session, capture: CaptureEvent, user_id: UUID) -> list[M
 
     candidates.sort(key=lambda item: (-item.score, item.seconds_from_target, str(item.trade.id)))
     return candidates
-
-
-def _companion_attachment_name(capture: CaptureEvent) -> str:
-    suffix = Path(capture.screenshot_original_filename or "capture.png").suffix.lower()
-    if suffix not in {".png", ".jpg", ".jpeg", ".webp"}:
-        suffix = ".png"
-    return f"companion-{capture.id}{suffix}"
-
-
-def _remove_companion_attachment(db: Session, capture: CaptureEvent) -> None:
-    """Remove legacy mirrored attachments created by older Companion matching code."""
-    filename = _companion_attachment_name(capture)
-    attachment = db.scalar(select(Attachment).where(Attachment.original_filename == filename))
-    if attachment is None:
-        return
-    try:
-        get_storage_provider(get_settings()).delete(attachment.storage_key)
-    finally:
-        db.delete(attachment)
 
 
 def force_match_capture(
@@ -217,14 +225,11 @@ def force_match_capture(
     capture.match_score = Decimal(f"{max(0.0, min(score, 1.0)):.6f}")
     capture.matched_at = utcnow()
     capture.match_method = method
-    # Companion screenshots remain CaptureEvents. Do not mirror them into manual attachments.
-    _remove_companion_attachment(db, capture)
     db.flush()
     return MatchResult("matched", trade.id, float(capture.match_score), 1, None)
 
 
 def clear_capture_match(db: Session, capture: CaptureEvent, *, status: str = "unmatched") -> None:
-    _remove_companion_attachment(db, capture)
     capture.match_status = status
     capture.matched_trade_id = None
     capture.match_score = None
@@ -234,6 +239,8 @@ def clear_capture_match(db: Session, capture: CaptureEvent, *, status: str = "un
 
 
 def reconcile_capture(db: Session, capture: CaptureEvent, user_id: UUID) -> MatchResult:
+    if capture.match_status == "matched" and capture.matched_trade_id is not None:
+        return MatchResult("matched", capture.matched_trade_id, float(capture.match_score or 0), 1, None)
     if capture.event_type == "wait":
         if capture.match_status == "suggested":
             clear_capture_match(db, capture)

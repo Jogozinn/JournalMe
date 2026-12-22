@@ -59,12 +59,12 @@ def _capture(storage: LocalFileStorage, user: User, account: TradingAccount | No
 def test_normalize_symbol_handles_chart_and_broker_futures() -> None:
     assert capture_matching.normalize_symbol("CME_MINI:MNQ1!") == "MNQ"
     assert capture_matching.normalize_symbol("MNQU6") == "MNQ"
+    assert capture_matching.normalize_symbol("MNQ 03-27") == "MNQ"
     assert capture_matching.normalize_symbol("NQ1!") == "NQ"
     assert capture_matching.normalize_symbol("XAUUSD") == "XAUUSD"
 
 
-def test_entry_capture_auto_matches_without_duplicate_trade_attachment(tmp_path, monkeypatch) -> None:
-    monkeypatch.setattr(capture_matching, "get_settings", lambda: SimpleNamespace(storage_path=tmp_path))
+def test_entry_capture_auto_matches_without_duplicate_trade_attachment(tmp_path) -> None:
     storage = LocalFileStorage(tmp_path)
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(engine)
@@ -101,8 +101,7 @@ def test_entry_capture_auto_matches_without_duplicate_trade_attachment(tmp_path,
         assert storage.read(capture.screenshot_storage_key) == b"fake-png-data"
 
 
-def test_ambiguous_nearby_trades_are_suggested_not_auto_matched(tmp_path, monkeypatch) -> None:
-    monkeypatch.setattr(capture_matching, "get_settings", lambda: SimpleNamespace(storage_path=tmp_path))
+def test_ambiguous_nearby_trades_are_suggested_not_auto_matched(tmp_path) -> None:
     storage = LocalFileStorage(tmp_path)
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(engine)
@@ -131,8 +130,7 @@ def test_ambiguous_nearby_trades_are_suggested_not_auto_matched(tmp_path, monkey
         assert db.scalar(select(func.count()).select_from(Attachment)) == 0
 
 
-def test_wait_capture_is_never_attached_to_an_executed_trade(tmp_path, monkeypatch) -> None:
-    monkeypatch.setattr(capture_matching, "get_settings", lambda: SimpleNamespace(storage_path=tmp_path))
+def test_wait_capture_is_never_attached_to_an_executed_trade(tmp_path) -> None:
     storage = LocalFileStorage(tmp_path)
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(engine)
@@ -156,6 +154,32 @@ def test_wait_capture_is_never_attached_to_an_executed_trade(tmp_path, monkeypat
         assert result.status == "unmatched"
         assert capture.matched_trade_id is None
         assert db.scalar(select(func.count()).select_from(Attachment)) == 0
+
+
+def test_explicit_contract_match_and_continuous_rollover_ambiguity(tmp_path) -> None:
+    storage = LocalFileStorage(tmp_path)
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    with Session(engine) as db:
+        user = User(email="roll@journalme.local", display_name="Rollover")
+        db.add(user)
+        db.flush()
+        account = TradingAccount(user_id=user.id, name="Rollover")
+        db.add(account)
+        db.flush()
+        at = datetime(2027, 3, 18, 18, 0, tzinfo=timezone.utc)
+        march = _trade(account, at)
+        march.symbol = "MNQ 03-27"
+        june = _trade(account, at + timedelta(seconds=155))
+        june.symbol = "MNQM7"
+        capture = _capture(storage, user, account, at)
+        db.add_all([march, june, capture])
+        db.flush()
+        assert capture_matching.reconcile_capture(db, capture, user.id).status == "suggested"
+        capture.symbol = "CME_MINI:MNQH7"
+        explicit = capture_matching.reconcile_capture(db, capture, user.id)
+        assert explicit.status == "matched"
+        assert explicit.trade_id == march.id
 
 
 def test_capture_api_uses_single_active_account_and_auto_matches(tmp_path, monkeypatch) -> None:
@@ -197,7 +221,6 @@ def test_capture_api_uses_single_active_account_and_auto_matches(tmp_path, monke
         api_prefix="/api/v1",
     )
     monkeypatch.setattr(captures_api, "get_settings", lambda: settings)
-    monkeypatch.setattr(capture_matching, "get_settings", lambda: settings)
 
     app = FastAPI()
     app.include_router(captures_api.router, prefix="/api/v1")

@@ -99,7 +99,7 @@ from app.services.importer import (
     exact_duplicate_count,
     parse_report,
 )
-from app.services.instrument_identity import root_symbol
+from app.services.instrument_identity import canonical_contract_key, root_symbol
 from app.services.intelligence import build_intelligence_overview
 from app.services.presets import (
     PresetConfigurationError,
@@ -1362,8 +1362,11 @@ def dashboard(
         "account": _account_dict(account, balance, dashboard_profile),
         "balance": _decimal(balance.resolved_current_balance),
         "balance_as_of": (
-            balance.imported_balance_as_of.isoformat()
-            if balance.resolution_method == "imported_snapshot"
+            balance.broker_snapshot_as_of.isoformat()
+            if balance.resolution_method in {"broker_reported_snapshot", "last_observed_broker_cash"}
+            and balance.broker_snapshot_as_of
+            else balance.imported_balance_as_of.isoformat()
+            if balance.resolution_method in {"imported_snapshot", "imported_snapshot_pending_reconciliation"}
             and balance.imported_balance_as_of
             else balance.calculated_balance_as_of.isoformat()
             if balance.calculated_balance_as_of
@@ -1780,7 +1783,21 @@ def list_broker_connections(db: Db, user: CurrentUser) -> list[dict[str, Any]]:
         .where(BrokerConnection.user_id == user.id)
         .order_by(BrokerConnection.created_at)
     ).all()
-    return [_broker_connection_dict(item) for item in items]
+    by_id = {item.id: item for item in items}
+    connections = []
+    for item in items:
+        installation = by_id.get(item.installation_id)
+        health = bridge_health(
+            status=item.status,
+            last_seen_at=item.last_seen_at,
+            last_sync_at=item.last_sync_at,
+            metadata=(installation or item).metadata_json or {},
+            source_metadata=(item.metadata_json or {}) if installation else None,
+            installation_last_seen_at=installation.last_seen_at if installation else None,
+            installation_status=installation.status if installation else None,
+        )
+        connections.append({**_broker_connection_dict(item), "health": health})
+    return connections
 
 
 @router.post("/broker-connections", status_code=status.HTTP_201_CREATED)
@@ -1927,13 +1944,23 @@ def broker_bridge_execution_batch_start(
         raise HTTPException(409, "Bridge source is not mapped to a JournalMe account.")
     metadata = dict(source.metadata_json or {})
     active = metadata.get("active_execution_batch") or {}
+    completed = metadata.get("last_completed_execution_batch") or {}
+    if completed.get("id") == str(payload.batch_id):
+        return {
+            "status": "complete",
+            "connection_id": str(source.id),
+            "expected_execution_count": completed["execution_count"],
+        }
     expected_ids = set(payload.expected_execution_ids)
-    if active.get("id") != str(payload.batch_id):
-        expected_ids.update(active.get("expected_execution_ids") or [])
+    expected_ids.update(active.get("expected_execution_ids") or [])
     metadata["active_execution_batch"] = {
         "id": str(payload.batch_id),
         "expected_execution_ids": sorted(expected_ids),
-        "started_at": _timestamp(datetime.now(timezone.utc)),
+        "started_at": (
+            active.get("started_at")
+            if active.get("id") == str(payload.batch_id)
+            else _timestamp(datetime.now(timezone.utc))
+        ),
     }
     source.metadata_json = metadata
     db.commit()
@@ -1957,19 +1984,36 @@ def broker_bridge_execution_batch_complete(
         raise HTTPException(409, "Bridge source is not mapped to a JournalMe account.")
     metadata = dict(source.metadata_json or {})
     active = metadata.get("active_execution_batch") or {}
+    completed = metadata.get("last_completed_execution_batch") or {}
+    if completed.get("id") == str(payload.batch_id):
+        return {
+            "status": "complete",
+            "connection_id": str(source.id),
+            "execution_count": completed["execution_count"],
+            "trade_ids": completed.get("trade_ids", []),
+            "completed_at": completed["completed_at"],
+        }
     if active.get("id") != str(payload.batch_id):
         raise HTTPException(409, "Execution replay batch is not the active account batch.")
     expected_ids = set(active.get("expected_execution_ids") or [])
     expected_ids.update(payload.expected_execution_ids)
-    found_ids = set(db.scalars(
-        select(BrokerExecutionEvent.external_execution_id).where(
+    received = db.execute(
+        select(BrokerExecutionEvent.external_execution_id, BrokerExecutionEvent.executed_at).where(
             BrokerExecutionEvent.connection_id == source.id,
             BrokerExecutionEvent.account_id == source.account_id,
             BrokerExecutionEvent.external_execution_id.in_(expected_ids),
         )
-    ).all()) if expected_ids else set()
+    ).all() if expected_ids else []
+    found_ids = {execution_id for execution_id, _ in received}
     missing_ids = expected_ids - found_ids
     if missing_ids:
+        metadata["active_execution_batch"] = {
+            **active,
+            "expected_execution_ids": sorted(expected_ids),
+            "missing_count": len(missing_ids),
+        }
+        source.metadata_json = metadata
+        db.commit()
         raise HTTPException(
             409,
             detail={
@@ -1981,19 +2025,27 @@ def broker_bridge_execution_batch_complete(
         )
     completed_at = datetime.now(timezone.utc)
     metadata.pop("active_execution_batch", None)
-    metadata["last_completed_execution_batch"] = {
-        "id": str(payload.batch_id),
-        "execution_count": len(expected_ids),
-        "completed_at": _timestamp(completed_at),
-    }
+    execution_times = [_as_aware_utc(executed_at) for _, executed_at in received]
     source.metadata_json = metadata
     trades = materialize_closed_trades(db, source)
+    trade_ids = [str(trade.id) for trade in trades]
+    source.metadata_json = {
+        **(source.metadata_json or {}),
+        "last_completed_execution_batch": {
+            "id": str(payload.batch_id),
+            "execution_count": len(expected_ids),
+            "completed_at": _timestamp(completed_at),
+            "first_execution_at": _timestamp(min(execution_times, default=None)),
+            "last_execution_at": _timestamp(max(execution_times, default=None)),
+            "trade_ids": trade_ids,
+        },
+    }
     db.commit()
     return {
         "status": "complete",
         "connection_id": str(source.id),
         "execution_count": len(expected_ids),
-        "trade_ids": [str(trade.id) for trade in trades],
+        "trade_ids": trade_ids,
         "completed_at": _timestamp(completed_at),
     }
 
@@ -2007,6 +2059,9 @@ def _bridge_source_connection(
     if installation.status == "removed":
         raise HTTPException(403, "Bridge installation is disconnected.")
     if installation.connection_type != "bridge_installation":
+        db.refresh(installation, with_for_update=True)
+        if installation.status == "removed":
+            raise HTTPException(403, "Bridge connection is disconnected.")
         if (
             source_account_name
             and installation.external_account_id
@@ -2022,7 +2077,7 @@ def _bridge_source_connection(
             BrokerConnection.source_namespace == source_namespace,
             BrokerConnection.source_account_name == source_account_name,
             BrokerConnection.user_id == installation.user_id,
-        )
+        ).with_for_update().execution_options(populate_existing=True)
     )
     if source is None or source.status == "removed" or source.account_id is None:
         raise HTTPException(409, "Source account is pending approval or disconnected.")
@@ -2141,9 +2196,27 @@ def broker_bridge_account_snapshot(
     source = _bridge_source_connection(
         db, connection, payload.source_namespace, payload.source_account_name
     )
+    if source.account_id is None:
+        raise HTTPException(409, "Source account is pending approval or disconnected.")
+    now = datetime.now(timezone.utc)
+    captured_at = payload.captured_at
+    if captured_at.tzinfo is None:
+        captured_at = captured_at.replace(tzinfo=timezone.utc)
+    if captured_at > now + timedelta(seconds=5):
+        raise HTTPException(422, "Balance observation timestamp is in the future.")
     metadata = dict(source.metadata_json or {})
+    previous = (metadata.get("account_snapshot") or {}).get("captured_at")
+    if previous:
+        try:
+            previous_at = datetime.fromisoformat(str(previous).replace("Z", "+00:00"))
+            if previous_at.tzinfo is None:
+                previous_at = previous_at.replace(tzinfo=timezone.utc)
+        except ValueError:
+            previous_at = None
+        if previous_at is not None and captured_at <= previous_at <= now + timedelta(seconds=5):
+            return {"status": "ok", "connection_id": str(source.id), "snapshot_updated": False}
     metadata["account_snapshot"] = {
-        "captured_at": _timestamp(payload.captured_at),
+        "captured_at": _timestamp(captured_at),
         "cash_value": _decimal(payload.cash_value),
         "net_liquidation": _decimal(payload.net_liquidation),
         "realized_pnl": _decimal(payload.realized_pnl),
@@ -2151,9 +2224,9 @@ def broker_bridge_account_snapshot(
     }
     source.metadata_json = metadata
     source.status = "connected"
-    source.last_seen_at = datetime.now(timezone.utc)
+    source.last_seen_at = now
     db.commit()
-    return {"status": "ok", "connection_id": str(source.id)}
+    return {"status": "ok", "connection_id": str(source.id), "snapshot_updated": True}
 
 
 @router.post("/broker-bridge/executions", status_code=status.HTTP_201_CREATED)
@@ -2176,6 +2249,25 @@ def broker_bridge_execution(
         )
     )
     if existing is not None:
+        if payload.commission is not None:
+            stored_at = _as_aware_utc(existing.executed_at)
+            reported_at = _as_aware_utc(payload.executed_at)
+            matches_execution = (
+                stored_at == reported_at
+                and existing.quantity == payload.quantity
+                and existing.price == payload.price
+                and existing.currency == payload.currency.upper()
+                and (existing.side in {"buy", "long"}) == (payload.side in {"buy", "long"})
+                and canonical_contract_key(existing.symbol, stored_at)
+                == canonical_contract_key(payload.symbol, reported_at)
+            )
+            if not matches_execution or (
+                existing.commission is not None and existing.commission != payload.commission
+            ):
+                raise HTTPException(409, "Conflicting execution or commission evidence requires reconciliation.")
+            if existing.commission is None:
+                existing.commission = payload.commission
+                db.flush()
         created_trades = (
             materialize_closed_trades(db, connection, symbol=existing.symbol)
             if existing.ingest_status != "needs_reconciliation"

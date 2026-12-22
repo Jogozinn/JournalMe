@@ -526,7 +526,7 @@ export default function TradeReviewPage() {
                             })}
                             aria-label="Enlarge capture"
                           >
-                            <AuthenticatedImage path={capture.screenshot_url} alt={`${possible ? "Possible" : "Companion"} ${capture.phase || capture.event_type} moment`} />
+                            <AuthenticatedImage path={capture.screenshot_url} alt={`${possible ? "Possible" : "Companion"} ${capture.phase || capture.event_type} moment`} retry={false} />
                           </button>
                         ) : (
                           <div className="trade-context-image trade-context-text-only">Text-only Companion moment</div>
@@ -570,7 +570,7 @@ export default function TradeReviewPage() {
                       onClick={() => setViewer({ path: screenshot.content_url, alt: screenshot.caption || screenshot.filename })}
                       aria-label="Enlarge screenshot"
                     >
-                      <AuthenticatedImage path={screenshot.content_url} alt={screenshot.caption || screenshot.filename} />
+                      <AuthenticatedImage path={screenshot.content_url} alt={screenshot.caption || screenshot.filename} retry={false} />
                     </button>
                     {screenshot.caption && <p className="trade-context-caption">{screenshot.caption}</p>}
                   </article>

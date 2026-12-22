@@ -42,19 +42,19 @@ def fallback_trading_date_for_timestamp(
     return day
 
 
-def fill_trade_date_map(db: Session, trade_ids: Iterable[UUID]) -> dict[UUID, date]:
+def fill_trade_date_map(
+    db: Session, trade_ids: Iterable[UUID], *, closing: bool = False
+) -> dict[UUID, date]:
     ids = list(dict.fromkeys(trade_ids))
     if not ids:
         return {}
     rows = db.execute(
         select(Fill.trade_id, Fill.trade_date)
         .where(Fill.trade_id.in_(ids), Fill.trade_id.is_not(None))
-        .order_by(Fill.timestamp.asc())
+        .order_by(Fill.timestamp.desc() if closing else Fill.timestamp.asc(), Fill.id)
     ).all()
-    # The first linked fill's broker trade date is authoritative for the
-    # flat-to-flat lifecycle. A properly reconciled lifecycle should not span
-    # broker trade dates; choosing the first keeps behavior deterministic if
-    # historical data is imperfect.
+    # Session attribution uses the opening fill. Realized flat-to-flat P&L
+    # uses the closing fill, including positions that cross the session boundary.
     result: dict[UUID, date] = {}
     for trade_id, trade_date in rows:
         if trade_id is not None and trade_id not in result:

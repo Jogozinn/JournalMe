@@ -15,6 +15,14 @@ type Connection = {
   bridge_key_configured: boolean; bridge_token_created_at: string | null;
   last_seen_at: string | null; last_sync_at: string | null;
   metadata_json: { pending_uploads?: number; legacy_pending_uploads?: number; last_failure_code?: string | null; last_failure_at?: string | null };
+  health?: {
+    last_balance_observation_at: string | null;
+    last_completed_replay_at: string | null;
+    last_replay_first_execution_at: string | null;
+    last_replay_last_execution_at: string | null;
+    known_missing_replay_executions: number | null;
+    active_replay_batch: boolean;
+  };
 };
 type Issued = { connection_id: string; bridge_token: string };
 type ImportSession = { id: string; account_id: string | null; status: string; committed_at: string | null; warnings: number; summary: { preview?: { coverage?: { start: string | null; end: string | null } } } };
@@ -111,7 +119,18 @@ export default function ConnectionsPage() {
       <section className={`card ${styles.section}`} aria-labelledby="accounts-title"><div className={styles.sectionHeader}><div><p className="eyebrow">Explicit authorization</p><h2 id="accounts-title">Detected NinjaTrader Accounts</h2></div><button className="button quiet" onClick={() => { setLoading(true); void load(); }}>Refresh</button></div>
         {!sources.length ? <p className={styles.empty}>Start NinjaTrader with the updated AddOn to detect connected accounts. New accounts remain pending until approved.</p> : <div className={styles.list}>{sources.map(item => <div className={styles.row} key={item.id}>
           <div><strong>{item.source_account_name}</strong><span className={styles.id}>{item.source_namespace} · {item.id.slice(0, 8)}</span></div>
-          <div><span className={styles.badge}>{item.account_id ? health(item) : "Pending approval"}</span><small>Seen {time(item.last_seen_at)} · Fill {time(item.last_sync_at)}</small></div>
+          <div>
+            <span className={styles.badge}>{item.account_id ? health(item) : "Pending approval"}</span>
+            <small>Seen {time(item.last_seen_at)} · Fill {time(item.last_sync_at)}</small>
+            {item.health && item.account_id && <>
+              <small>Balance observed {time(item.health.last_balance_observation_at)}</small>
+              {item.health.active_replay_batch && <small>Replay pending{item.health.known_missing_replay_executions != null ? ` · ${item.health.known_missing_replay_executions} expected fills missing` : ""}</small>}
+              {item.health.last_completed_replay_at && <small>
+                Last session replay {time(item.health.last_completed_replay_at)}
+                {item.health.last_replay_first_execution_at && ` · fills ${time(item.health.last_replay_first_execution_at)} to ${time(item.health.last_replay_last_execution_at)}`}
+              </small>}
+            </>}
+          </div>
           <div className={styles.map}>{item.account_id ? <strong>{accounts.find(a => a.id === item.account_id)?.name ?? "Account unavailable"}</strong> : <><select aria-label={`JournalMe destination for ${item.source_account_name}`} value={selected[item.id] ?? ""} onChange={e => setSelected({ ...selected, [item.id]: e.target.value })}><option value="">Choose JournalMe account</option>{accounts.map(a => <option value={a.id} key={a.id}>{a.name}</option>)}</select><button className="button" disabled={!selected[item.id] || busy !== null} onClick={() => void authorize(item)}>Authorize</button></>}{item.status === "removed" && item.account_id ? <button className="button" disabled={busy !== null} onClick={() => void authorize(item, item.account_id!)}>Reconnect</button> : <button className="button quiet" disabled={busy !== null} onClick={() => setConfirm(item)}>Disconnect</button>}</div>
         </div>)}</div>}
       </section>

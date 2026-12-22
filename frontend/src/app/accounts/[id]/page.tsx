@@ -408,15 +408,16 @@ export default function AccountDetailPage() {
           <h2>{money(account.current_balance, account.currency)}</h2>
           <small>{account.balance_resolution.resolution_method.replaceAll("_", " ")} · starting balance {money(account.starting_balance, account.currency)}</small>
           <small>Journal calculated balance: {money(account.balance_resolution.calculated_balance, account.currency)}</small>
+          {account.balance_resolution.reconciliation_warning && <small className="warning-text">{account.balance_resolution.reconciliation_warning}</small>}
           {(account.balance_resolution.broker_reported_cash_value != null || account.balance_resolution.broker_reported_net_liquidation != null) && (
             <small>
-              Broker reported {money(account.balance_resolution.broker_reported_cash_value ?? account.balance_resolution.broker_reported_net_liquidation, account.currency)}
+              {account.balance_resolution.broker_reported_cash_value != null ? "Broker cash" : "Broker equity"} {money(account.balance_resolution.broker_reported_cash_value ?? account.balance_resolution.broker_reported_net_liquidation, account.currency)}
               {account.balance_resolution.broker_snapshot_fresh ? " · fresh" : " · stale"}
               {account.balance_resolution.broker_snapshot_as_of ? ` · ${dateTime(account.balance_resolution.broker_snapshot_as_of)}` : ""}
               {account.balance_resolution.broker_snapshot_source_account ? ` · ${account.balance_resolution.broker_snapshot_source_account}` : ""}
             </small>
           )}
-          {account.balance_resolution.broker_snapshot_fresh && Number(account.balance_resolution.reconciliation_difference) !== 0 && (
+          {account.balance_resolution.resolution_method === "broker_reported_snapshot" && Number(account.balance_resolution.reconciliation_difference) !== 0 && (
             <small className="warning-text">Broker and journal balance difference: {money(account.balance_resolution.reconciliation_difference, account.currency)}</small>
           )}
         </div>

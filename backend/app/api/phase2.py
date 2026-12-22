@@ -13,7 +13,7 @@ from typing import Annotated, Any
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session, selectinload
@@ -2038,12 +2038,21 @@ def export_archive(db: Db, user: CurrentUser) -> StreamingResponse:
     )
 
 
+class _BoundedResearchArchive(io.BytesIO):
+    def write(self, data: bytes) -> int:
+        if self.tell() + len(data) > 64 * 1024 * 1024:
+            raise HTTPException(413, "Research pack exceeds WaveRR's 64 MiB transfer limit.")
+        return super().write(data)
+
+
 @router.get("/exports/waverr-research.zip")
 def export_waverr_research_pack(
     account_id: UUID,
     db: Db,
     user: CurrentUser,
-) -> StreamingResponse:
+    sync: bool = False,
+    if_none_match: Annotated[str | None, Header()] = None,
+) -> Response:
     """Export time-aligned Companion episodes for WaveRR research.
 
     Live observations are kept distinct from post-outcome data so downstream
@@ -2051,6 +2060,7 @@ def export_waverr_research_pack(
     does not modify WaveRR or any production trading behavior.
     """
     account = _account(db, user, account_id)
+    export_started_at = utcnow()
     episodes = list(
         db.scalars(
             select(TradingEpisode)
@@ -2062,7 +2072,7 @@ def export_waverr_research_pack(
         ).all()
     )
     storage = get_storage_provider(get_settings())
-    archive = io.BytesIO()
+    archive = _BoundedResearchArchive() if sync else io.BytesIO()
     episode_index: list[dict[str, Any]] = []
     legacy_captures = list(
         db.scalars(
@@ -2222,17 +2232,54 @@ def export_waverr_research_pack(
     attachment_by_id = {item.id: item for item in [*trade_attachments, *daily_attachments]}
     account_attachments = list(attachment_by_id.values())
     balance_resolution = resolve_account_balance(db, account)
+    promotions = [promotion_dict(item) for item in links_for(db, account.id)]
+    account_state = {**_model_dict(account), **lifecycle_metadata(account)}
+    moments_by_episode: dict[UUID, list[CaptureEvent]] = defaultdict(list)
+    if episodes:
+        for moment in db.scalars(
+            select(CaptureEvent)
+            .join(TradingEpisode, TradingEpisode.id == CaptureEvent.episode_id)
+            .where(
+                TradingEpisode.user_id == user.id,
+                TradingEpisode.account_id == account.id,
+                CaptureEvent.user_id == user.id,
+            )
+            .order_by(CaptureEvent.captured_at, CaptureEvent.created_at, CaptureEvent.id)
+        ):
+            moments_by_episode[moment.episode_id].append(moment)
+
+    sync_headers: dict[str, str] = {}
+    missing_media = False
+    if sync:
+        # Storage references are immutable. Hash source metadata first so a
+        # steady-state poll needs neither ZIP compression nor object-store reads.
+        source_rows = (
+            episodes, legacy_captures, all_trades, all_fills, all_orders,
+            live_executions, daily_balances, cash_transactions, trade_journals,
+            daily_journals, weekly_reviews, monthly_reviews, goals, manual_adjustments,
+            trade_playbooks, checklist_responses, rule_violations, tags_catalog,
+            playbooks, trade_sequences, sequence_links, account_attachments,
+            [moment for moments in moments_by_episode.values() for moment in moments],
+        )
+        revision = hashlib.sha256()
+        revision.update(json.dumps(
+            ["waverr-pack-v3-sync-1", account_state, promotions,
+             sorted((str(trade.id), sorted(str(tag.id) for tag in trade.tags)) for trade in all_trades)],
+            sort_keys=True,
+        ).encode())
+        for rows in source_rows:
+            revision.update(json.dumps(
+                sorted(json.dumps(_model_dict(item), sort_keys=True) for item in rows)
+            ).encode())
+        sync_headers = {"Cache-Control": "private, no-store", "ETag": f'W/"{revision.hexdigest()}"'}
+        if if_none_match == sync_headers["ETag"]:
+            return Response(status_code=304, headers=sync_headers)
+
     flat_moment_index: list[dict[str, Any]] = []
 
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as bundle:
         for episode in episodes:
-            moments = list(
-                db.scalars(
-                    select(CaptureEvent)
-                    .where(CaptureEvent.episode_id == episode.id)
-                    .order_by(CaptureEvent.captured_at.asc(), CaptureEvent.created_at.asc())
-                ).all()
-            )
+            moments = moments_by_episode[episode.id]
             folder = f"episodes/{episode.id}"
             moment_payloads: list[dict[str, Any]] = []
             for position, moment in enumerate(moments, start=1):
@@ -2253,6 +2300,7 @@ def export_waverr_research_pack(
                         bundle.writestr(screenshot_path, storage.get(moment.screenshot_storage_key))
                         payload["screenshot_path"] = screenshot_path
                     except FileNotFoundError:
+                        missing_media = True
                         payload["screenshot_missing"] = True
                 moment_payloads.append(payload)
                 flat_moment_index.append({
@@ -2390,6 +2438,7 @@ def export_waverr_research_pack(
                     bundle.writestr(screenshot_path, storage.get(capture.screenshot_storage_key))
                     payload["screenshot_path"] = screenshot_path
                 except FileNotFoundError:
+                    missing_media = True
                     payload["screenshot_missing"] = True
             bundle.writestr(f"{folder}/moment.json", json.dumps(payload, indent=2))
             legacy_index.append(
@@ -2474,6 +2523,7 @@ def export_waverr_research_pack(
                 bundle.writestr(attachment_path, storage.get(item.storage_key))
                 payload["export_path"] = attachment_path
             except FileNotFoundError:
+                missing_media = True
                 payload["missing_from_storage"] = True
             attachment_payloads.append(payload)
         bundle.writestr("dataset/attachments.json", json.dumps(attachment_payloads, indent=2))
@@ -2481,9 +2531,9 @@ def export_waverr_research_pack(
             "dataset/account_state.json",
             json.dumps(
                 {
-                    "account": {**_model_dict(account), **lifecycle_metadata(account)},
+                    "account": account_state,
                     "lifecycle": {
-                        "promotions": [promotion_dict(x) for x in links_for(db, account.id)]
+                        "promotions": promotions
                     },
                     "balance_resolution": balance_resolution.as_dict(),
                     "note": "Snapshot/derived balances are context. Canonical trade/fill accounting should remain independently auditable.",
@@ -2508,7 +2558,7 @@ def export_waverr_research_pack(
             "product": "JournalMe",
             "export_type": "waverr_research_pack",
             "schema_version": 3,
-            "generated_at": utcnow().isoformat(),
+            "generated_at": (export_started_at if sync else utcnow()).isoformat(),
             "account": {
                 "id": str(account.id),
                 "name": account.name,
@@ -2553,13 +2603,15 @@ def export_waverr_research_pack(
             "This package is for research only and should flow through WaveRR hypothesis/testing/governance before any production change.\n",
         )
 
+    if missing_media:
+        sync_headers.pop("ETag", None)
     archive.seek(0)
     safe_account = "".join(char if char.isalnum() or char in {"-", "_"} else "-" for char in account.name).strip("-") or "account"
     filename = f"journalme-waverr-research-{safe_account}.zip"
     return StreamingResponse(
         archive,
         media_type="application/zip",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers={"Content-Disposition": f'attachment; filename="{filename}"', **sync_headers},
     )
 
 

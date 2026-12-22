@@ -1,5 +1,6 @@
 import json
 from datetime import datetime, timedelta, timezone
+from uuid import uuid4
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -167,22 +168,24 @@ def test_episode_accepts_optional_timeline_updates(tmp_path, monkeypatch) -> Non
 def test_moment_can_start_episode_automatically(tmp_path, monkeypatch) -> None:
     client, account_id = _client(tmp_path, monkeypatch)
     now = datetime(2026, 9, 28, 15, 0, tzinfo=timezone.utc)
+    submission = {"metadata": json.dumps({
+        "account_id": account_id,
+        "submission_id": str(uuid4()),
+        "captured_at": now.isoformat(),
+        "phase": "wait",
+        "symbol": "MNQ",
+        "note": "No clean setup. Stayed out.",
+    })}
     response = client.post(
         "/api/v1/captures/moments",
-        data={
-            "metadata": json.dumps(
-                {
-                    "account_id": account_id,
-                    "captured_at": now.isoformat(),
-                    "phase": "wait",
-                    "symbol": "MNQ",
-                    "note": "No clean setup. Stayed out.",
-                }
-            )
-        },
+        data=submission,
     )
     assert response.status_code == 201, response.text
     payload = response.json()
     assert payload["episode_id"]
     assert payload["episode"]["status"] == "wait"
     assert payload["episode"]["moment_count"] == 1
+    retry = client.post("/api/v1/captures/moments", data=submission)
+    assert retry.status_code == 201, retry.text
+    assert retry.json()["id"] == payload["id"]
+    assert retry.json()["episode"]["moment_count"] == 1

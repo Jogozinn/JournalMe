@@ -154,11 +154,20 @@ export async function api<T>(
   }
 }
 
-export async function apiBlob(path: string): Promise<Blob> {
-  const target = path.startsWith("http://") || path.startsWith("https://") ? path : assetUrl(path);
+export async function apiBlob(path: string, signal?: AbortSignal): Promise<Blob> {
+  const apiOrigin = new URL(API_URL, window.location.origin).origin;
+  const target = new URL(
+    /^https?:\/\//i.test(path) ? path : assetUrl(path),
+    window.location.origin,
+  );
+  if (target.origin !== apiOrigin) {
+    throw new ApiError("JournalMe could not load that file.", 400);
+  }
   const doFetch = async (authHeaders: HeadersInit) => fetch(target, {
     headers: authHeaders,
     cache: "no-store",
+    redirect: "error",
+    signal,
   });
   let response = await doFetch(await authorizationHeaders());
   if (response.status === 401 && hostedAuthEnabled) {

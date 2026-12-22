@@ -4,11 +4,14 @@ from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
+from heapq import heappop, heappush
 from typing import Any, Callable
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
 from app.models import DailyJournal, Trade, TradingAccount
+from app.services.account_lifecycle import outcome, stage
+from app.services.trading_calendar import fallback_trading_date_for_timestamp
 
 ZERO = Decimal("0")
 
@@ -52,6 +55,7 @@ class FeatureRow:
     previous_pnl: Decimal | None
     minutes_since_previous: Decimal | None
     previous_quantity: Decimal | None
+    preceding_losses: int
 
 
 def _feature_rows(accounts: list[TradingAccount], trades: list[Trade]) -> list[FeatureRow]:
@@ -64,31 +68,40 @@ def _feature_rows(accounts: list[TradingAccount], trades: list[Trade]) -> list[F
     rows: list[FeatureRow] = []
     for account_id, account_trades in grouped.items():
         account = account_map[account_id]
-        zone = ZoneInfo(account.timezone)
-        account_trades.sort(key=lambda item: _utc(item.entry_timestamp))
-        per_day: dict[str, int] = defaultdict(int)
+        account_trades.sort(key=lambda item: (_utc(item.entry_timestamp), str(item.id)))
+        trade_number = 0
+        pending_closes: list[tuple[datetime, str, Trade]] = []
         previous: Trade | None = None
-        previous_day: str | None = None
+        previous_day = None
+        preceding_losses = 0
         for trade in account_trades:
-            local_day = _utc(trade.entry_timestamp).astimezone(zone).date().isoformat()
+            entry = _utc(trade.entry_timestamp)
+            local_day = fallback_trading_date_for_timestamp(entry, account.timezone)
             if previous_day != local_day:
                 previous = None
-            per_day[local_day] += 1
+                trade_number = 0
+                preceding_losses = 0
+                pending_closes.clear()
+            while pending_closes and pending_closes[0][0] < entry:
+                _, _, previous = heappop(pending_closes)
+                preceding_losses = preceding_losses + 1 if previous.net_pnl < 0 else 0
+            trade_number += 1
             gap = None
             if previous is not None:
-                seconds = (_utc(trade.entry_timestamp) - _utc(previous.exit_timestamp)).total_seconds()
-                gap = Decimal(str(max(seconds, 0))) / Decimal("60")
+                seconds = (entry - _utc(previous.exit_timestamp)).total_seconds()
+                gap = Decimal(str(seconds)) / Decimal("60")
             rows.append(
                 FeatureRow(
                     trade=trade,
                     account_id=account_id,
-                    trade_number=per_day[local_day],
+                    trade_number=trade_number,
                     previous_pnl=previous.net_pnl if previous is not None else None,
                     minutes_since_previous=gap,
                     previous_quantity=previous.contract_quantity if previous is not None else None,
+                    preceding_losses=preceding_losses,
                 )
             )
-            previous = trade
+            heappush(pending_closes, (_utc(trade.exit_timestamp), str(trade.id), trade))
             previous_day = local_day
     return rows
 
@@ -166,6 +179,7 @@ def _comparison_insight(
     condition_b: str,
     rows: list[FeatureRow],
     selector: Callable[[FeatureRow], bool],
+    total_rows: int,
 ) -> dict[str, Any] | None:
     a = [row for row in rows if selector(row)]
     b = [row for row in rows if not selector(row)]
@@ -185,8 +199,11 @@ def _comparison_insight(
         "evidence_score": score,
         "explanation": explanation,
         "difference_in_expectancy": _decimal(diff),
-        "condition": {"label": condition_a, **_group_metrics(a)},
-        "comparison": {"label": condition_b, **_group_metrics(b)},
+        "eligible_trades": len(rows),
+        "excluded_trades": total_rows - len(rows),
+        "account_count": len({row.account_id for row in rows}),
+        "condition": {"label": condition_a, **_group_metrics(a), "trade_ids": [str(row.trade.id) for row in a[-5:]]},
+        "comparison": {"label": condition_b, **_group_metrics(b), "trade_ids": [str(row.trade.id) for row in b[-5:]]},
     }
 
 
@@ -335,9 +352,8 @@ def build_intelligence_overview(
     total_trading_days: set[tuple[UUID, str]] = set()
     for account in accounts:
         account_trades = [trade for trade in trades if trade.account_id == account.id]
-        zone = ZoneInfo(account.timezone)
         days = {
-            _utc(trade.entry_timestamp).astimezone(zone).date().isoformat()
+            fallback_trading_date_for_timestamp(trade.entry_timestamp, account.timezone)
             for trade in account_trades
         }
         total_trading_days.update((account.id, day) for day in days)
@@ -354,6 +370,8 @@ def build_intelligence_overview(
                 "provider": account.provider,
                 "account_type": account.account_type.value,
                 "lifecycle_status": account.lifecycle_status.value,
+                "stage": stage(account),
+                "outcome": outcome(account),
                 "active": account.active,
                 "include_in_learning": account.include_in_learning,
                 "metrics": _metrics(account_trades),
@@ -376,6 +394,7 @@ def build_intelligence_overview(
             condition_a="Trades 1–3 of the day",
             condition_b="Trade 4+ of the day",
             rows=rows,
+            total_rows=len(rows),
             selector=lambda row: row.trade_number <= 3,
         ),
         _comparison_insight(
@@ -385,15 +404,17 @@ def build_intelligence_overview(
             condition_a="Immediately after a losing trade",
             condition_b="After a non-losing trade",
             rows=[row for row in rows if row.previous_pnl is not None],
+            total_rows=len(rows),
             selector=lambda row: bool(row.previous_pnl is not None and row.previous_pnl < 0),
         ),
         _comparison_insight(
             key="rapid_reentry",
-            title_when_a_weaker="Rapid re-entry is hurting expectancy",
-            title_when_a_stronger="Rapid re-entry has historically helped expectancy",
+            title_when_a_weaker="Rapid re-entry is associated with lower expectancy",
+            title_when_a_stronger="Rapid re-entry is associated with higher expectancy",
             condition_a="Entered within 5 minutes of the prior exit",
             condition_b="Waited more than 5 minutes",
             rows=[row for row in rows if row.minutes_since_previous is not None],
+            total_rows=len(rows),
             selector=lambda row: bool(row.minutes_since_previous is not None and row.minutes_since_previous <= 5),
         ),
         _comparison_insight(
@@ -403,11 +424,22 @@ def build_intelligence_overview(
             condition_a="Size increased at least 25% after a loss",
             condition_b="Size held or reduced after a loss",
             rows=[row for row in rows if row.previous_pnl is not None and row.previous_pnl < 0 and row.previous_quantity is not None],
+            total_rows=len(rows),
             selector=lambda row: bool(
                 row.previous_quantity is not None
                 and row.previous_quantity > 0
                 and row.trade.contract_quantity >= row.previous_quantity * Decimal("1.25")
             ),
+        ),
+        _comparison_insight(
+            key="loss_streak",
+            title_when_a_weaker="Expectancy is lower after consecutive losses",
+            title_when_a_stronger="Expectancy is higher after consecutive losses",
+            condition_a="After two or more closed losses",
+            condition_b="After one closed loss",
+            rows=[row for row in rows if row.preceding_losses > 0],
+            selector=lambda row: row.preceding_losses >= 2,
+            total_rows=len(rows),
         ),
     ]
     insights.extend(item for item in candidates if item is not None)

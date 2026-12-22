@@ -75,6 +75,7 @@ def test_waverr_research_pack_preserves_live_timeline_and_screenshot(tmp_path, m
         db.flush()
         capture.screenshot_storage_key = storage.put(capture.id, "chart.png", b"chart-bytes")
         db.commit()
+        capture_id = capture.id
         user_id = user.id
         account_id = account.id
 
@@ -106,6 +107,18 @@ def test_waverr_research_pack_preserves_live_timeline_and_screenshot(tmp_path, m
         assert moment["recorded_live"] is True
         assert moment["note"] == "Swept the low; waiting for confirmation."
         assert bundle.read(moment["screenshot_path"]) == b"chart-bytes"
+
+    sync_path = f"/api/v1/exports/waverr-research.zip?account_id={account_id}&sync=true"
+    initial = client.get(sync_path)
+    assert initial.status_code == 200, initial.text
+    headers = {"If-None-Match": initial.headers["ETag"]}
+    assert client.get(sync_path, headers=headers).status_code == 304
+    with Session(engine) as db:
+        db.get(CaptureEvent, capture_id).note = "Original observation with a correction."
+        db.commit()
+    changed = client.get(sync_path, headers=headers)
+    assert changed.status_code == 200, changed.text
+    assert changed.headers["ETag"] != initial.headers["ETag"]
 
 
 def test_waverr_research_pack_includes_unjournaled_account_trade(tmp_path, monkeypatch) -> None:

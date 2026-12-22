@@ -140,6 +140,23 @@ def test_stale_snapshot_rolls_forward_newer_activity() -> None:
     db.close()
 
 
+def test_snapshot_holds_when_position_spans_report_cutoff() -> None:
+    db, account = _db()
+    db.add(DailyBalance(
+        account_id=account.id, import_file_id=uuid4(), trade_date=date(2026, 7, 29),
+        total_amount=Decimal("51000"), total_realized_pnl=Decimal("1000"), source_identity="test",
+    ))
+    trade = _trade(account, "250", datetime(2026, 7, 29, 15, tzinfo=timezone.utc))
+    trade.exit_timestamp += timedelta(days=1)
+    db.add(trade)
+    db.flush()
+    result = resolve_account_balance(db, account)
+    assert result.resolved_current_balance == Decimal("51000")
+    assert result.resolution_method == "imported_snapshot_pending_reconciliation"
+    assert result.reconciliation_warning
+    db.close()
+
+
 def test_current_snapshot_wins_but_preserves_reconciliation_difference() -> None:
     db, account = _db()
     at = datetime(2026, 7, 30, 15, tzinfo=timezone.utc)
