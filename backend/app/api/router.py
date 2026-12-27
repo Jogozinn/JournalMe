@@ -101,6 +101,7 @@ from app.services.importer import (
 )
 from app.services.instrument_identity import canonical_contract_key, root_symbol
 from app.services.intelligence import build_intelligence_overview
+from app.services.decision_evidence import summarize_decision_evidence, trade_evidence
 from app.services.presets import (
     PresetConfigurationError,
     PresetReplacementRequired,
@@ -203,6 +204,11 @@ def _trade_detail_payload(
 ) -> dict[str, Any]:
     payload = _trade_dict(trade, detail=True)
     payload.update(_trade_review_navigation(db, user, trade, date_mode=date_mode))
+    evidence = trade_evidence(db, user.id, [trade])[trade.id]
+    payload["decision_evidence"] = {
+        "intent": "prospective_context" if any(row["stage"] == "decision_time" for row in evidence) else "unknown",
+        "captures": evidence,
+    }
     return payload
 
 
@@ -1576,12 +1582,14 @@ def intelligence_overview(
     )
     if current_account_id is not None and current_account_id not in selected_ids:
         _account_or_404(db, user, current_account_id)
-    return build_intelligence_overview(
+    result = build_intelligence_overview(
         accounts,
         trades,
         journals,
         current_account_id=current_account_id,
     )
+    result["decision_evidence"] = summarize_decision_evidence(trade_evidence(db, user.id, trades))
+    return result
 
 
 @router.get("/push/config")

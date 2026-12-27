@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 from app.auth import get_current_user
 from app.config import get_settings
 from app.database import get_db
+from app.services.decision_evidence import timely_capture
 from app.models import CaptureEvent, Trade, TradingAccount, TradingEpisode, User, UserPreference, utcnow
 from app.services.capture_matching import (
     clear_capture_match,
@@ -207,7 +208,7 @@ def _parse_moment_metadata(raw: str) -> dict[str, Any]:
         "captured_at": _parse_timestamp(data.get("captured_at"), "captured_at", default=utcnow()),
         "event_type": event_type,
         "phase": phase,
-        "recorded_live": bool(data.get("recorded_live", True)),
+        "recorded_live": data.get("recorded_live", True) is True,
         "account_id": account_id,
         "symbol": symbol,
         "side": _parse_side(data.get("side")),
@@ -582,6 +583,7 @@ async def create_moment(
 ) -> dict[str, Any]:
     """Create one optional-screenshot timeline update, automatically starting an episode when needed."""
     data = _parse_moment_metadata(metadata)
+    received_at = utcnow()
     capture_id = data["submission_id"] or uuid4()
     if data["submission_id"] is not None:
         existing = _submitted_moment(db, user, capture_id)
@@ -644,7 +646,8 @@ async def create_moment(
         captured_at=data["captured_at"],
         event_type=data["event_type"],
         phase=data["phase"],
-        recorded_live=data["recorded_live"],
+        created_at=received_at,
+        recorded_live=data["recorded_live"] and timely_capture(data["captured_at"], received_at),
         symbol=symbol,
         side=side,
         note=data["note"],

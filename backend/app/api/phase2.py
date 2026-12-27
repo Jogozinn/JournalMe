@@ -25,6 +25,7 @@ from app.config import get_settings
 from app.database import get_db
 from app.domain import TradeSide
 from app.services import research_sync_auth
+from app.services.decision_evidence import moment_stage
 from app.models import (
     AccountGroup,
     AccountGroupMember,
@@ -2362,7 +2363,7 @@ def export_waverr_research_pack(
         )
         revision = hashlib.sha256()
         revision.update(json.dumps(
-            ["waverr-pack-v3-sync-2" if media_request is not None else "waverr-pack-v3-sync-1",
+            ["waverr-pack-v3-sync-3" if media_request is not None else "waverr-pack-v3-sync-2-decision-evidence",
              account_state, promotions,
              sorted((str(trade.id), sorted(str(tag.id) for tag in trade.tags)) for trade in all_trades)],
             sort_keys=True,
@@ -2381,13 +2382,24 @@ def export_waverr_research_pack(
         for episode in episodes:
             moments = moments_by_episode[episode.id]
             folder = f"episodes/{episode.id}"
+            trade = db.get(Trade, episode.matched_trade_id) if episode.matched_trade_id else None
+            if trade is not None and trade.account_id != account.id:
+                trade = None
             moment_payloads: list[dict[str, Any]] = []
             for position, moment in enumerate(moments, start=1):
                 payload = _model_dict(
                     moment,
                     exclude={"screenshot_storage_key", "screenshot_original_filename", "screenshot_mime"},
                 )
-                payload["knowledge_stage"] = "decision_time" if moment.recorded_live else "retrospective_addition"
+                scoped = moment.account_id == account.id and moment.matched_trade_id in {None, episode.matched_trade_id}
+                stage = moment_stage(
+                    moment, trade if moment.match_status == "matched" and moment.matched_trade_id else None,
+                    wait=trade is None and episode.status == "wait",
+                ) if scoped else "timing_unverified"
+                payload["decision_evidence_stage"] = stage
+                payload["knowledge_stage"] = "decision_time" if (
+                    stage == "decision_time" or (stage == "prospective_idea" and trade is None)
+                ) else "retrospective_addition"
                 payload["sequence"] = position
                 payload["has_screenshot"] = bool(moment.screenshot_storage_key)
                 payload["screenshot_path"] = None
@@ -2409,7 +2421,6 @@ def export_waverr_research_pack(
                     "export_folder": folder,
                 })
 
-            trade = db.get(Trade, episode.matched_trade_id) if episode.matched_trade_id else None
             fills: list[Fill] = []
             orders: list[Order] = []
             trade_payload: dict[str, Any] | None = None
@@ -2478,7 +2489,7 @@ def export_waverr_research_pack(
             episode_payload.update(
                 {
                     "knowledge_model": {
-                        "decision_time": "recorded_live moments and their screenshots; safe as contemporaneous human evidence",
+                        "decision_time": "Explicitly phased capture whose original capture and server receipt times precede entry, or a timely recorded wait",
                         "retrospective_addition": "added later; do not feed backward into entry-time evaluation without an explicit hindsight flag",
                         "outcome": "trade/fill/order results known after execution",
                         "post_outcome_review": "review/reflection written with outcome knowledge",

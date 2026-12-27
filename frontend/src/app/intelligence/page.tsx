@@ -32,6 +32,7 @@ type Insight = {
 
 type IntelligenceOverview = {
   selected_account_ids: string[];
+  decision_evidence?: { trades_examined: number; prospective_trades: number; trade_ids: string[] };
   summary: Metrics;
   coverage: {
     accounts: number;
@@ -241,6 +242,13 @@ export default function IntelligencePage() {
             </p>
           </section>
 
+          {overview.decision_evidence && <section className="card">
+            <h2>Decision evidence</h2>
+            <p>{overview.decision_evidence.prospective_trades} of {overview.decision_evidence.trades_examined} trades have context captured and received before entry.</p>
+            {overview.decision_evidence.trade_ids.length > 0 && <ul>
+              {overview.decision_evidence.trade_ids.map((id, index) => <li key={id}><Link href={`/trades/${id}`}>Review evidence for trade {index + 1}</Link></li>)}
+            </ul>}
+          </section>}
           {overview.current_vs_history && overview.current_vs_history.history.trades > 0 && (
             <section className="card current-history-card">
               <div className="section-title intelligence-section-title"><div><p className="eyebrow">Current vs history</p><h2>How the present account compares</h2></div></div>

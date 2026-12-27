@@ -16,6 +16,7 @@ type TradeDetail = Trade & {
   source_quality: string;
   reconciliation_warnings: string[];
   journal: Record<string, string | number | boolean | null> | null;
+  decision_evidence?: { intent: string; captures: Array<{ capture_id: string; stage: string; phase: string | null; received_at: string | null }> };
   previous_trade_id: string | null;
   next_trade_id: string | null;
   review_position: {
@@ -494,6 +495,15 @@ export default function TradeReviewPage() {
               </label>
             </div>
 
+            {trade.decision_evidence && <div className="review-guidance">
+              <strong>{trade.decision_evidence.intent === "prospective_context" ? "Prospective context recorded" : "Original intent unknown"}</strong>
+              {trade.decision_evidence.captures.length > 0 && <ul>
+                {trade.decision_evidence.captures.map((item) => <li key={item.capture_id}>
+                  <Link href={`/captures?selected=${item.capture_id}`}>{item.phase?.replaceAll("_", " ") || "Capture"}</Link>
+                  {" · "}{item.stage.replaceAll("_", " ")}{item.received_at && ` · received ${dateTime(item.received_at)}`}
+                </li>)}
+              </ul>}
+            </div>}
             {!manualScreenshots.length && !companionCaptures.length ? (
               <div className="screenshot-empty">
                 <Icon name="journal" />

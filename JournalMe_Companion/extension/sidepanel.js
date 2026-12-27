@@ -376,7 +376,7 @@ function momentMetadata() {
     page_url: pendingCapture?.pageUrl || null,
     page_title: pendingCapture?.pageTitle || null,
     source: "journalme_chrome_extension",
-    recorded_live: Number.isFinite(ageMs) ? ageMs <= 15 * 60 * 1000 : true,
+    recorded_live: Number.isFinite(ageMs) && ageMs <= 15 * 60 * 1000,
   };
 }
 

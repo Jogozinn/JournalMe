@@ -7,7 +7,7 @@ from uuid import uuid4
 
 import httpx
 
-from tools.sync_waverr_research import complete_media, run_cycle
+from tools.sync_waverr_research import complete_media, run_cycle, wait_for_core
 
 
 def test_poll_resumes_owned_accounts_independently_after_failed_import(monkeypatch):
@@ -94,3 +94,47 @@ def test_media_rehydration_reuses_cached_bytes_only_with_matching_account():
         import pytest
         with pytest.raises(ValueError, match="cached media"):
             complete_media(pack(False), manifest, state, uuid4())
+
+
+def test_startup_wait_retries_without_credentials(monkeypatch):
+    responses = iter([httpx.Response(503), httpx.Response(200, json={"product": "WaveRR"})])
+    observed = []
+
+    def health(request):
+        observed.append(request.url.path)
+        assert "Authorization" not in request.headers
+        return next(responses)
+
+    monkeypatch.setattr("tools.sync_waverr_research.time.sleep", lambda _: None)
+    with httpx.Client(transport=httpx.MockTransport(health)) as client:
+        assert wait_for_core(client, "http://127.0.0.1:8010", 2)
+    assert observed == ["/health", "/health"]
+
+
+def test_managed_stop_finishes_current_poll_and_publishes_its_status(tmp_path, monkeypatch):
+    from tools import sync_waverr_research as sync
+
+    state = tmp_path / "sync.sqlite3"
+    stop = tmp_path / "stop"
+    args = argparse.Namespace(
+        state=state,
+        journalme="https://journalme.example/api/v1",
+        waverr="http://127.0.0.1:8010",
+        wait_core_seconds=0,
+        watch=True,
+        stop_file=stop,
+    )
+    attempts = []
+
+    def poll(options, _client, _connection):
+        attempts.append(options.state)
+        stop.touch()
+        return True
+
+    monkeypatch.setattr(sync, "run_cycle", poll)
+    assert sync.watch(args) == 0
+    assert attempts == [state]
+    with sqlite3.connect(state) as connection:
+        receipt = json.loads(connection.execute("SELECT result FROM runner_status").fetchone()[0])
+    assert receipt["last_attempt_utc"]
+    assert receipt["last_error"] is None

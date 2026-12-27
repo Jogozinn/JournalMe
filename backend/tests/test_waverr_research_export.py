@@ -59,6 +59,7 @@ def test_waverr_research_pack_preserves_live_timeline_and_screenshot(tmp_path, m
             account_id=account.id,
             episode_id=episode.id,
             captured_at=now,
+            created_at=now,
             event_type="update",
             phase="pre_entry",
             recorded_live=True,
@@ -106,6 +107,7 @@ def test_waverr_research_pack_preserves_live_timeline_and_screenshot(tmp_path, m
         folder = manifest["episodes"][0]["folder"]
         moment = json.loads(bundle.read(f"{folder}/moments.jsonl").decode().strip())
         assert moment["knowledge_stage"] == "decision_time"
+        assert moment["decision_evidence_stage"] == "prospective_idea"
         assert moment["recorded_live"] is True
         assert moment["note"] == "Swept the low; waiting for confirmation."
         assert bundle.read(moment["screenshot_path"]) == b"chart-bytes"

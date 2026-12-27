@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import errno
 import getpass
 import hashlib
 import io
@@ -12,7 +13,7 @@ import sqlite3
 import tempfile
 import time
 import zipfile
-from contextlib import closing
+from contextlib import closing, contextmanager
 from ctypes import wintypes
 from datetime import datetime, timezone
 from pathlib import Path
@@ -272,6 +273,36 @@ def run_cycle(args: argparse.Namespace, client: httpx.Client, state: sqlite3.Con
     return all_succeeded
 
 
+def wait_for_core(client: httpx.Client, waverr: str, seconds: float) -> bool:
+    deadline = time.monotonic() + seconds
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            response = client.get(f"{waverr}/health", timeout=min(remaining, 2.0))
+            if response.is_success:
+                payload = response.json()
+                if isinstance(payload, dict) and payload.get("product") == "WaveRR":
+                    return True
+        except (httpx.HTTPError, ValueError):
+            pass
+        time.sleep(min(max(0.0, deadline - time.monotonic()), 1.0))
+    return False
+
+
+@contextmanager
+def sync_lease(state: Path):
+    """Serialize pollers using the same durable checkpoint across launchers."""
+    path = state.resolve().with_suffix(".sync.lock")
+    with path.open("a+b") as handle:
+        handle.seek(0)
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--journalme", default="http://127.0.0.1:8066/api/v1")
@@ -279,10 +310,14 @@ def main() -> int:
     parser.add_argument("--account", action="append", type=UUID, default=[])
     parser.add_argument("--state", type=Path, required=True)
     parser.add_argument("--watch", action="store_true")
+    parser.add_argument("--stop-file", type=Path)
     parser.add_argument("--status", action="store_true")
     parser.add_argument("--credential-file", type=Path)
     parser.add_argument("--store-credential", action="store_true")
+    parser.add_argument("--wait-core-seconds", type=float, default=0)
     args = parser.parse_args()
+    if not 0 <= args.wait_core_seconds <= 300:
+        parser.error("--wait-core-seconds must be in the range 0 to 300.")
     if args.status:
         if not args.state.is_file():
             parser.error("No checkpoint has been written.")
@@ -324,9 +359,24 @@ def main() -> int:
             and not args.credential_file and not os.getenv("JOURNALME_SYNC_ACCESS_TOKEN")):
         parser.error("Hosted JournalMe requires a current JOURNALME_SYNC_ACCESS_TOKEN.")
 
+    try:
+        with sync_lease(args.state):
+            return watch(args)
+    except OSError as exc:
+        if exc.errno not in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
+            raise
+        print("JournalMe sync checkpoint is already owned or its lease cannot be opened.", flush=True)
+        return 3
+
+
+def watch(args: argparse.Namespace) -> int:
     with closing(sqlite3.connect(args.state, timeout=5)) as state, httpx.Client(
         timeout=60, trust_env=False, follow_redirects=False
     ) as client:
+        if args.wait_core_seconds and not wait_for_core(client, args.waverr, args.wait_core_seconds):
+            print("WaveRR startup readiness deadline elapsed.", flush=True)
+            if not args.watch:
+                return 1
         state.execute(
             "CREATE TABLE IF NOT EXISTS checkpoints (journalme TEXT, waverr TEXT, account_id TEXT, "
             "result TEXT NOT NULL, PRIMARY KEY (journalme, waverr, account_id))"
@@ -336,7 +386,7 @@ def main() -> int:
             "PRIMARY KEY(journalme,waverr))"
         )
         delay = 30
-        while True:
+        while not (args.stop_file and args.stop_file.exists()):
             error = None
             try:
                 success = run_cycle(args, client, state)
@@ -359,8 +409,13 @@ def main() -> int:
                 print("Synchronization status could not be saved.", flush=True)
             if not args.watch:
                 return 0 if success else 1
-            time.sleep(300 if success else delay)
+            deadline = time.monotonic() + (300 if success else delay)
+            while time.monotonic() < deadline:
+                if args.stop_file and args.stop_file.exists():
+                    return 0
+                time.sleep(min(1, max(0, deadline - time.monotonic())))
             delay = 30 if success else min(delay * 2, 300)
+    return 0
 
 
 if __name__ == "__main__":
